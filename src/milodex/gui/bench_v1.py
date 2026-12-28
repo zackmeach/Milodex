@@ -176,12 +176,16 @@ class BenchStrategyState:
       ``Start Trading`` vs ``Stop Trading`` verb visibility per ADR
       0049 Decision 4. Kept as a bool in v1 to match the bool surface
       area of the menu rule; richer session-state modeling is deferred.
+    - ``rerun_while_passing``: offer ``Initiate Backtest`` even though the
+      backtest evidence passes. ``gate_result`` is the paper gate's verdict,
+      so evidence can pass and still need improving before capital.
     """
 
     current_stage: Stage
     evidence_by_stage: dict[Stage, EvidenceRecord] = field(default_factory=dict)
     runs_in_flight: dict[Stage, bool] = field(default_factory=dict)
     is_session_running: bool = False
+    rerun_while_passing: bool = False
 
 
 @dataclass(frozen=True)
@@ -332,6 +336,8 @@ def re_run_verb(evidence: EvidenceRecord, *, is_run_in_flight: bool) -> str | No
         must transition the evidence to ``Invalidated`` before a re-run
         is offered. Prevents blind re-runs of a configuration that
         already produced usable passing evidence.
+        :func:`compute_menu_items` makes two exceptions: idle rows, and
+        ``rerun_while_passing``.
       - ``Aging+Pending`` and ``Stale+Pending``: a run is in flight
         on top of prior evidence (typically a refresh-in-flight). The
         ``is_run_in_flight`` guard is the canonical way to express
@@ -512,7 +518,14 @@ def compute_menu_items(state: BenchStrategyState) -> list[MenuItem]:
     if backtest_evidence is not None:
         backtest_in_flight = state.runs_in_flight.get(Stage.BACKTEST, False)
         verb = re_run_verb(backtest_evidence, is_run_in_flight=backtest_in_flight)
-        if verb is None and state.current_stage == Stage.IDLE and not backtest_in_flight:
+        # Passing evidence hides the re-run verb, except on the shelf and while
+        # ``rerun_while_passing`` is set. The second case keeps ADR 0050's
+        # two-click re-test (Demote to Backtest, Initiate Backtest).
+        if (
+            verb is None
+            and not backtest_in_flight
+            and (state.current_stage == Stage.IDLE or state.rerun_while_passing)
+        ):
             verb = LABEL_INITIATE_BACKTEST
         if verb is not None:
             items.append(

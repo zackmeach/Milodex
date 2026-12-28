@@ -950,6 +950,7 @@ def test_bench_pr_m_evidence_packet_keys_are_stable(tmp_path: Path) -> None:
         "promotionType",
     }
     assert set(packet["gate"].keys()) == {
+        "tier",
         "failures",
         "freshness",
         "gateResult",

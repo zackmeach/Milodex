@@ -50,21 +50,41 @@ def _stage_label(stage: str) -> str:
 def _status_copy(
     stage: str,
     failures: tuple[str, ...],
+    capital_failures: tuple[str, ...],
     sharpe: float | None,
     max_dd: float | None,
     trade_count: int | None,
+    *,
+    gate_exempt: bool,
 ) -> tuple[str, str, str]:
     if sharpe is None and max_dd is None and trade_count is None:
         return "info", "Config valid", "awaiting evidence."
     if failures:
-        labels = {"S": "Sharpe", "D": "Max-dd", "N": "Trades"}
-        failed = ", ".join(labels[code] for code in failures)
+        failed = _gate_labels(failures)
         return "warning", f"{failed} gate failing", "view evidence before any move."
+    if stage in {"idle", "backtest"} and capital_failures:
+        return (
+            "warning",
+            "Paper gate passes",
+            f"but not capital ({_gate_labels(capital_failures)}).",
+        )
+    if stage == "backtest" and gate_exempt:
+        return "positive", "Gate-exempt", "lifecycle criteria are checked on submit."
     if stage == "backtest":
-        return "positive", "Gates pass", "paper-eligible through the CLI path."
+        return "positive", "Gates pass", "paper and capital."
     if stage == "paper":
         return "positive", "Paper evidence passing", "monitor live-feed behavior."
     return "info", "Evidence recorded", "stage remains governed by existing policy."
+
+
+def _gate_labels(codes: tuple[str, ...]) -> str:
+    labels = {"S": "Sharpe", "D": "Max-dd", "N": "Trades"}
+    return ", ".join(labels[code] for code in codes)
+
+
+def _stage_mismatch_copy(config_stage: str) -> tuple[str, str, str]:
+    """Status copy when only the config's stage keeps Promote off an eligible row."""
+    return "warning", "Promotion unrecorded", f"but config already says {config_stage}."
 
 
 def _frozen_unrecorded_copy(stage: str) -> tuple[str, str, str]:

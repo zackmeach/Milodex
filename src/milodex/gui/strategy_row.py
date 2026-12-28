@@ -119,7 +119,10 @@ class _StrategyRow:
     # backtest; these fields only make the in-between state visible.
     frozen_unrecorded: bool = False
     frozen_stage: str = ""
+    # Failures against the gate ahead of the row, named by ``gate_tier``: the
+    # paper gate for idle/backtest rows, the capital gate from paper onward.
     gate_failures: tuple[str, ...] = ()
+    gate_tier: str = "capital"
     archetype: str = ""
     status_kind: str = "info"
     status_word: str = "Configured"
@@ -142,6 +145,8 @@ class _StrategyRow:
     # PR G will wire the menu computation and PR E will populate fixtures.
     # Not exposed in `as_qml()` yet — that wiring is PR G's scope.
     evidence_by_stage: dict[Stage, EvidenceRecord] = field(default_factory=dict)
+    # Offer Initiate Backtest although evidence_by_stage passes (the paper gate).
+    rerun_while_passing: bool = False
     runs_in_flight: dict[Stage, bool] = field(default_factory=dict)
 
     def as_qml(self) -> dict[str, Any]:

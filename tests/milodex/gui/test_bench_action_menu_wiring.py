@@ -41,10 +41,12 @@ class _FakeRow:
     strategy_id: str = "test.strategy.v1"
     name: str = "Test Strategy"
     stage: str = "backtest"
+    meta_stage: str = ""
     session_state: str = "not_running"
     gate_failures: tuple = ()
     evidence_by_stage: dict = field(default_factory=dict)
     runs_in_flight: dict = field(default_factory=dict)
+    rerun_while_passing: bool = False
     job_status: str = ""
     # Consumed by _action_intent_preview for the D-8 Promote-to-Paper caveat.
     backtest_run_started_at: str = ""

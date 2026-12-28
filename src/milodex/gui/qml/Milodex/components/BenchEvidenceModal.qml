@@ -139,6 +139,10 @@ Item {
             value: root._or(root._pktEvidence.runId || root.rowData.evidenceRunId)
         }
         EvidenceField {
+            label: "Gate tier"
+            value: root._or(root._pktGate.tier)
+        }
+        EvidenceField {
             label: "Gate failures"
             value: root._fmtList(root._pktGate.failures || root.rowData.gateFailures)
             multiLine: true

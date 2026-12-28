@@ -59,19 +59,25 @@ For each blocked row, ``gateFailures`` is a list of short codes per ADR 0009:
 - ``"D"`` — MaxDD >= 15% (:data:`~milodex.promotion.state_machine.MAX_DRAWDOWN_PCT`)
 - ``"N"`` — trade count < 30 (:data:`~milodex.promotion.state_machine.MIN_TRADES`)
 
-Constants are imported from :mod:`milodex.promotion.state_machine` rather
-than duplicated here.
+These are the CAPITAL gate. Promotion to paper uses a looser gate; see
+:func:`_strategy_gate_failures`. Thresholds are read from
+:mod:`milodex.promotion.policy` rather than duplicated here.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
+import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from milodex.gui import _event_queries
-from milodex.promotion.state_machine import MAX_DRAWDOWN_PCT, MIN_SHARPE, MIN_TRADES
+from milodex.promotion.policy import ACTIVE_PROMOTION_POLICY, GateThresholds
+from milodex.promotion.state_machine import MIN_TRADES
+
+if TYPE_CHECKING:
+    from milodex.strategies.loader import StrategyConfig
 
 logger = logging.getLogger(__name__)
 
@@ -226,13 +232,19 @@ def _compute_gate_failures(
     max_dd: float | None,
     trade_count: int | None,
     family: str = "",
+    *,
+    gate: GateThresholds = ACTIVE_PROMOTION_POLICY.capital_gate,
+    min_trades: int = MIN_TRADES,
 ) -> list[str]:
     """Derive gate-failure codes from raw backtest metrics.
 
+    Judges the CAPITAL gate by default. Paper entry has its own, looser gate:
+    use :func:`_strategy_gate_failures` for anything about promotion to paper.
+
     Returns a list of short strings per ADR 0009:
-    - ``"S"`` — Sharpe <= MIN_SHARPE
-    - ``"D"`` — MaxDD >= MAX_DRAWDOWN_PCT
-    - ``"N"`` — trade count < MIN_TRADES
+    - ``"S"`` — Sharpe <= ``gate.min_sharpe``
+    - ``"D"`` — MaxDD >= ``gate.max_drawdown_pct``
+    - ``"N"`` — trade count < ``min_trades``
     """
     # Regime strategies are lifecycle-proof and exempt from statistical gate thresholds
     # (CLAUDE.md "Strategy bank, two roles"; SRS R-PRM-004). This is a read-model
@@ -242,13 +254,52 @@ def _compute_gate_failures(
     if family == "regime":
         return []
     failures: list[str] = []
-    if sharpe is None or sharpe <= MIN_SHARPE:
+    if sharpe is None or sharpe <= gate.min_sharpe:
         failures.append("S")
-    if max_dd is None or max_dd >= MAX_DRAWDOWN_PCT:
+    if max_dd is None or max_dd >= gate.max_drawdown_pct:
         failures.append("D")
-    if trade_count is None or trade_count < MIN_TRADES:
+    if trade_count is None or trade_count < min_trades:
         failures.append("N")
     return failures
+
+
+def _is_gate_exempt(strategy_id: str) -> bool:
+    """True for the policy-listed lifecycle-proof strategy (ADR 0058)."""
+    return strategy_id in ACTIVE_PROMOTION_POLICY.lifecycle_gate.applies_to
+
+
+def _strategy_gate_failures(
+    config: StrategyConfig,
+    sharpe: float | None,
+    max_dd: float | None,
+    trade_count: int | None,
+    *,
+    gate: GateThresholds,
+) -> list[str]:
+    """Failure codes for *config* against *gate*, by the rules a promotion applies.
+
+    With the paper gate this must agree with what a Bench submit decides
+    (``promotion.orchestrator`` -> ``check_gate(to_stage="paper")``): the config's
+    own trade floor, and the exemption by policy-listed strategy id, not by family.
+    """
+    if _is_gate_exempt(config.strategy_id):
+        return []
+    configured = config.backtest.get("min_trades_required")
+    try:
+        min_trades = (
+            ACTIVE_PROMOTION_POLICY.default_trade_floor if configured is None else int(configured)
+        )
+    except (TypeError, ValueError, OverflowError):
+        # The loader does not check the type, and a submit raises on such a value.
+        # Nothing clears an unreadable floor, and the other rows still render.
+        min_trades = sys.maxsize
+    return _compute_gate_failures(
+        sharpe,
+        max_dd,
+        trade_count,
+        gate=gate,
+        min_trades=min_trades,
+    )
 
 
 def _query_bank(
