@@ -12,6 +12,7 @@ import pytest
 import requests
 from alpaca.common.exceptions import APIError
 
+from milodex.broker import BrokerConnectionError, BrokerError, OrderNotFoundError
 from milodex.broker.alpaca_client import AlpacaBrokerClient
 from milodex.broker.models import (
     AccountInfo,
@@ -23,12 +24,16 @@ from milodex.broker.models import (
 )
 
 
-def _make_429_api_error() -> APIError:
-    """Construct an APIError that reports status_code == 429."""
+def _make_api_error(status_code: int, message: str = "error") -> APIError:
     http_error = MagicMock(spec=requests.exceptions.HTTPError)
     http_error.response = MagicMock()
-    http_error.response.status_code = 429
-    return APIError('{"code": 429, "message": "too many requests"}', http_error)
+    http_error.response.status_code = status_code
+    return APIError(f'{{"code": {status_code}, "message": "{message}"}}', http_error)
+
+
+def _make_429_api_error() -> APIError:
+    """Construct an APIError that reports status_code == 429."""
+    return _make_api_error(429, "too many requests")
 
 
 @pytest.fixture()
@@ -119,6 +124,32 @@ class TestGetOrder:
         assert isinstance(result, Order)
         assert result.status == OrderStatus.FILLED
         assert result.filled_quantity == 10.0
+
+    def test_unknown_order_id_is_order_not_found(self, client):
+        client._client.get_order_by_id.side_effect = _make_api_error(404, "order not found")
+        with pytest.raises(OrderNotFoundError):
+            client.get_order("purged")
+
+    @pytest.mark.parametrize("status_code", [401, 403, 429, 500, 503])
+    def test_any_other_failure_is_not_order_not_found(self, client, status_code):
+        """Order sync closes an order for good on not-found, so nothing else may look like it."""
+        client._client.get_order_by_id.side_effect = _make_api_error(status_code)
+        with patch("time.sleep"), pytest.raises(BrokerError) as caught:
+            client.get_order("order-abc-123")
+        assert not isinstance(caught.value, OrderNotFoundError)
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            requests.exceptions.ReadTimeout("read timeout=10"),
+            requests.exceptions.ConnectionError("Connection aborted."),
+        ],
+    )
+    def test_network_failure_is_a_connection_error(self, client, failure):
+        """Raw, it aborted a whole order sync instead of leaving that one order open."""
+        client._client.get_order_by_id.side_effect = failure
+        with patch("time.sleep"), pytest.raises(BrokerConnectionError):
+            client.get_order("order-abc-123")
 
 
 class TestCancelOrder:

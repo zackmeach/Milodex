@@ -459,7 +459,13 @@ def _daily_human_lines(
         lines.append(f"  (broker unreachable: {portfolio.get('error') or 'unknown'})")
     lines.append("")
 
-    rejections = sum(1 for e in explanations if not e.risk_allowed)
+    # Reconcile bookkeeping rows also carry risk_allowed=False; no order was rejected.
+    rejections = sum(
+        1
+        for e in explanations
+        if not e.risk_allowed
+        and e.decision_type not in ("reconcile_incident", "reconcile_order_sync")
+    )
     submitted = sum(1 for t in trades if t.status == "submitted")
     lines.append("Today's Activity")
     lines.append(

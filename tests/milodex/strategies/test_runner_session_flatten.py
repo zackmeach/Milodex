@@ -816,13 +816,15 @@ def test_no_trustworthy_deadline_fails_closed(harness, day, cause):
 
 
 @pytest.mark.parametrize("lifecycle", ["multi_session", None], ids=["multi_session", "daily"])
-def test_non_same_session_runners_never_read_next_close_or_load_xnys(
-    harness, monkeypatch, lifecycle
-):
-    def xnys(cls):
-        raise AssertionError("a non-same_session runner loaded the XNYS table")
+def test_non_same_session_runners_have_no_session_deadline(harness, monkeypatch, lifecycle):
+    """No ``next_close`` read and no session policy. Only a daily runner reads the XNYS table,
+    to know which sessions have completed (ADR 0057 addendum 2026-12-28)."""
 
-    monkeypatch.setattr(SessionCalendar, "xnys", classmethod(xnys))
+    def xnys(cls):
+        raise AssertionError("a multi_session runner loaded the XNYS table")
+
+    if lifecycle == "multi_session":
+        monkeypatch.setattr(SessionCalendar, "xnys", classmethod(xnys))
     h = harness(days=(EDT_DAY,), lifecycle=lifecycle)
 
     h.cycle(et(EDT_DAY, 15, 57))

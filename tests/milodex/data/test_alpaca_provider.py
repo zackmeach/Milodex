@@ -353,7 +353,8 @@ class TestGetBarsBatching:
 
         # Cache is readable per-symbol on a second call. Each symbol's warm read
         # fires exactly one adjustment-epoch probe (the fixed mock returns the
-        # same closes, so both probes match and no full refetch happens).
+        # same closes, so both probes match and no full refetch happens), then one
+        # batched call refreshes the last cached day for both.
         provider._client.get_stock_bars.reset_mock()
         result2 = provider.get_bars(
             symbols=symbols,
@@ -361,7 +362,7 @@ class TestGetBarsBatching:
             start=date(2025, 1, 15),
             end=date(2025, 1, 15),
         )
-        assert provider._client.get_stock_bars.call_count == 2  # one probe per symbol
+        assert provider._client.get_stock_bars.call_count == 3  # 2 probes + 1 batched refresh
         assert float(result2["AAPL"].to_dataframe()["close"].iloc[0]) == pytest.approx(150.0)
         assert float(result2["MSFT"].to_dataframe()["close"].iloc[0]) == pytest.approx(300.0)
 
@@ -404,7 +405,7 @@ class TestGetBarsBatching:
 
         Setup: AAPL has cache covering 2024-06-01 to 2025-01-14; MSFT has no cache.
         Request range: 2024-06-01 to 2025-01-15.
-        - AAPL only needs the 1-day tail: (2025-01-15, 2025-01-15)
+        - AAPL only needs the tail from its last cached day: (2025-01-14, 2025-01-15)
         - MSFT needs the full range: (2024-06-01, 2025-01-15)
         These are different date ranges -> 2 batched API calls.
         """
@@ -423,7 +424,7 @@ class TestGetBarsBatching:
         provider._client.get_stock_bars.reset_mock()
 
         # Now request AAPL + MSFT from 2024-06-01 to 2025-01-15.
-        # AAPL cache covers 2024-06-01..2025-01-14; it only needs the +1 day tail.
+        # AAPL cache covers 2024-06-01..2025-01-14; it only needs the tail from 01-14.
         # MSFT has no cache; it needs the full range.
         # These are two different ranges -> 2 API calls.
         provider._client.get_stock_bars.return_value = MagicMock(
@@ -442,7 +443,7 @@ class TestGetBarsBatching:
             end=date(2025, 1, 15),
         )
 
-        # AAPL needs (2025-01-15, 2025-01-15); MSFT needs (2024-06-01, 2025-01-15) -> 2 calls
+        # AAPL needs (2025-01-14, 2025-01-15); MSFT needs (2024-06-01, 2025-01-15) -> 2 calls
         assert provider._client.get_stock_bars.call_count >= 2
 
 
@@ -470,8 +471,9 @@ class TestGetBarsCaching:
         call) and, on a match, serves from cache WITHOUT refetching the full range.
 
         R-DAT-003 + bug-sweep #1 (corporate-action staleness guard): the old
-        contract (zero API calls on a hit) is replaced by 'exactly one probe
-        call, and no full refetch on a match' (a divergence-heal would be +2).
+        contract (zero API calls on a hit) is replaced by 'one probe call, plus
+        one refresh of the last cached day when the window ends on it, and no
+        full refetch on a match'.
         """
         provider._client.get_stock_bars.return_value = MagicMock(data={"AAPL": [mock_alpaca_bar]})
         provider.get_bars(
@@ -489,14 +491,14 @@ class TestGetBarsCaching:
             start=date(2025, 1, 15),
             end=date(2025, 1, 15),
         )
-        assert provider._client.get_stock_bars.call_count == call_count_after_first + 1
+        assert provider._client.get_stock_bars.call_count == call_count_after_first + 2
         assert "AAPL" in result
         assert len(result["AAPL"]) == 1
 
     def test_adjustment_probe_match_serves_cache_without_full_refetch(self, provider):
         """On a match, the probe is a SINGLE-DAY request for the EARLIEST cached
-        bar (not the recent tail) and the full multi-day range is not refetched —
-        the served bars are the untouched cached values."""
+        bar (not the recent tail). The only other request is the last-cached-day
+        refresh, and bars it does not return keep their cached values."""
         ts13 = datetime(2025, 1, 13, 5, 0, tzinfo=UTC)
         ts14 = datetime(2025, 1, 14, 5, 0, tzinfo=UTC)
         ts15 = datetime(2025, 1, 15, 5, 0, tzinfo=UTC)
@@ -522,10 +524,16 @@ class TestGetBarsCaching:
             end=date(2025, 1, 15),
         )
 
-        assert provider._client.get_stock_bars.call_count == 1  # probe only, no full refetch
-        req = provider._client.get_stock_bars.call_args.args[0]
-        assert req.start.date() == date(2025, 1, 13)  # earliest cached bar...
-        assert req.end.date() == date(2025, 1, 13)  # ...single day, not the full range
+        ranges = [
+            (call.args[0].start.date(), call.args[0].end.date())
+            for call in provider._client.get_stock_bars.call_args_list
+        ]
+        assert ranges == [
+            (date(2025, 1, 13), date(2025, 1, 13)),  # probe: earliest cached bar, single day
+            # refresh of the last cached day, with the completed days before it as evidence
+            # that the price adjustment has not changed
+            (date(2025, 1, 13), date(2025, 1, 15)),
+        ]
         assert result["AAPL"].to_dataframe()["close"].tolist() == pytest.approx(
             [100.0, 101.0, 102.0]
         )
@@ -579,7 +587,8 @@ class TestGetBarsCaching:
             end=date(2025, 1, 15),
         )
         assert result2["AAPL"].to_dataframe()["close"].tolist() == pytest.approx([50.0, 50.0, 50.0])
-        assert provider._client.get_stock_bars.call_count == 1  # just the matching probe
+        # The matching probe + the last-cached-day refresh; no second heal.
+        assert provider._client.get_stock_bars.call_count == 2
 
     def test_adjustment_probe_error_serves_cache_fail_safe(self, provider):
         """If the probe call errors, serve the cache unchanged (status quo before
@@ -802,13 +811,14 @@ class TestGetBarsCaching:
 
     def test_stale_cache_behind_today_fetches_full_tail(self, provider):
         """A daily cache that has fallen days behind today must re-fetch the
-        whole gap (cache_end+1 .. today), not just (today, today).
+        whole tail (cache_end .. today), not just (today, today).
 
         The today-only range returns empty from the live feed, so the cache
         would otherwise stay pinned at its last-warmed bar -- the 2026-05-28
         silent per-universe staleness bug (largecap stuck at 05-18 while ETFs
         were current). The discriminating assertion is the requested START:
-        buggy code requests start == today; the fix requests start == cache_end+1.
+        buggy code requests start == today. The last cached day itself is
+        included because it may have been cached before its session finished.
         """
         today = datetime.now(tz=UTC).date()
         cache_end = today - timedelta(days=10)
@@ -842,11 +852,10 @@ class TestGetBarsCaching:
         )
 
         request = provider._client.get_stock_bars.call_args.args[0]
-        # Discriminator: the fetch must START at cache_end+1 to fill the gap,
+        # Discriminator: the fetch must START at cache_end to fill the gap,
         # not at `today` (which returns empty live and never heals the cache).
-        assert request.start.date() == cache_end + timedelta(days=1), (
-            f"expected gap-fill starting {cache_end + timedelta(days=1)}, "
-            f"got {request.start.date()}"
+        assert request.start.date() == cache_end, (
+            f"expected tail fetch starting {cache_end}, got {request.start.date()}"
         )
         assert request.end.date() == today
         # Corroborating: the cache heals -- latest bar is now today.
@@ -1333,3 +1342,411 @@ def test_timeframe_map_covers_every_timeframe_member() -> None:
 
     missing = [tf for tf in Timeframe if tf not in _TIMEFRAME_MAP]
     assert not missing, f"Timeframe members missing from _TIMEFRAME_MAP: {missing}"
+
+
+class _FakeMarket:
+    """Alpaca stand-in whose answers depend on the clock, like the real feed.
+
+    A bar is published once its session opens (13:30Z) and keeps changing until the close
+    (20:00Z): the daily bar is ``PARTIAL`` until then and ``FINAL`` after, and 5Min bars
+    appear one by one. The open is final from the start. From ``ex_date`` on, every earlier
+    bar is re-scaled by ``factor``, like Alpaca's adjusted series after a split or dividend.
+    """
+
+    OPEN, PARTIAL, FINAL = 89.0, 90.0, 100.0
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 7, 6, 21, tzinfo=UTC)
+        self.ex_date: date | None = None
+        self.factor = 1.0
+        self.requests: list[tuple[list[str], date, date]] = []
+        self.error: Exception | None = None
+
+    def get_stock_bars(self, request):
+        symbols = request.symbol_or_symbols
+        symbols = [symbols] if isinstance(symbols, str) else list(symbols)
+        start, end = request.start.date(), request.end.date()
+        self.requests.append((symbols, start, end))
+        if self.error is not None:
+            raise self.error
+        daily = request.timeframe.unit_value.value == "Day"
+        bars = []
+        for ts in pd.bdate_range(start, end):
+            opens = datetime(ts.year, ts.month, ts.day, 13, 30, tzinfo=UTC)
+            closes = opens.replace(hour=20, minute=0)
+            scale = 1.0
+            if self.ex_date and ts.date() < self.ex_date <= self.now.date():
+                scale = self.factor
+            if daily and self.now >= opens:
+                close = self.FINAL if self.now >= closes else self.PARTIAL
+                bar = _make_bar(opens.replace(hour=4, minute=0), close * scale)
+                bar.open = self.OPEN * scale
+                bars.append(bar)
+            elif not daily:
+                last = min(self.now, closes - timedelta(minutes=5))
+                stamps = pd.date_range(opens, last, freq="5min") if last >= opens else []
+                bars.extend(_make_bar(s.to_pydatetime(), self.FINAL * scale) for s in stamps)
+        return MagicMock(data={symbol: list(bars) for symbol in symbols})
+
+
+class TestLastCachedDayIsRefreshed:
+    """The newest cached day may have been cached before its session finished.
+
+    A day is only known complete once a later day is cached, so every tail fetch covers the
+    last cached day and a warm read ending on it refreshes it. Before this, a bar cached
+    mid-session was permanent as soon as the UTC date moved on: the gap scan looks for
+    missing dates, and that date was not missing.
+    """
+
+    MON, TUE, WED = date(2026, 7, 6), date(2026, 7, 7), date(2026, 7, 8)
+    START = date(2026, 6, 22)
+    # Five completed sessions before TUE, re-read as evidence of an unchanged adjustment.
+    WITNESS = date(2026, 6, 30)
+
+    @pytest.fixture()
+    def market(self, provider, monkeypatch):
+        market = _FakeMarket()
+        provider._client = market
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return market.now
+
+        monkeypatch.setattr("milodex.data.alpaca_provider.datetime", _Clock)
+        return market
+
+    @staticmethod
+    def _read(provider, market, now, start, end, timeframe=Timeframe.DAY_1, symbols=("TLT",)):
+        market.now = now
+        market.requests.clear()
+        return provider.get_bars(list(symbols), timeframe, start, end)["TLT"].to_dataframe()
+
+    @staticmethod
+    def _on(df, day):
+        return df[pd.to_datetime(df["timestamp"]).dt.date == day]
+
+    def test_daily_bar_cached_mid_session_is_replaced_next_day(self, provider, market):
+        mid = self._read(
+            provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE
+        )
+        assert self._on(mid, self.TUE)["close"].tolist() == [market.PARTIAL]
+
+        after = self._read(
+            provider, market, datetime(2026, 7, 8, 21, tzinfo=UTC), self.START, self.WED
+        )
+        assert self._on(after, self.TUE)["close"].tolist() == [market.FINAL]
+        assert market.requests == [(["TLT"], self.WITNESS, self.WED)]
+
+    def test_intraday_session_cut_short_is_completed_next_day(self, provider, market):
+        """A 5Min runner's last fetch is at 15:55 ET at best, or whenever it was stopped."""
+        tf = Timeframe.MINUTE_5
+        mid = self._read(
+            provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE, tf
+        )
+        assert len(self._on(mid, self.TUE)) == 19
+        after = self._read(
+            provider, market, datetime(2026, 7, 8, 15, tzinfo=UTC), self.START, self.WED, tf
+        )
+        assert len(self._on(after, self.TUE)) == 78
+
+    def test_warm_read_ending_on_last_cached_day_refreshes_it(self, provider, market):
+        """The backtest path: end < today and the cache ends exactly there."""
+        self._read(provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE)
+        later = datetime(2026, 7, 20, 21, tzinfo=UTC)
+        df = self._read(provider, market, later, self.START, self.TUE)
+        assert self._on(df, self.TUE)["close"].tolist() == [market.FINAL]
+        # Persisted, not just served: a direct cache read sees the final bar too.
+        cached = provider._cache.read("TLT", Timeframe.DAY_1)
+        assert self._on(cached, self.TUE)["close"].tolist() == [market.FINAL]
+
+    def test_warm_read_before_last_cached_day_does_not_refresh(self, provider, market):
+        """A later cached day proves the requested one complete: probe only."""
+        now = datetime(2026, 7, 7, 21, tzinfo=UTC)
+        self._read(provider, market, now, self.START, self.TUE)
+        self._read(provider, market, now, self.START, self.MON)
+        assert market.requests == [(["TLT"], self.START, self.START)]
+
+    def test_warm_refresh_is_one_batched_call_for_the_universe(self, provider, market):
+        """One probe per symbol already exists; the refresh must not double the call count."""
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        universe = ("TLT", "SPY", "QQQ")
+        self._read(provider, market, now, self.START, self.TUE, symbols=universe)
+        self._read(provider, market, now, self.START, self.TUE, symbols=universe)
+        refreshes = [r for r in market.requests if r[2] == self.TUE]
+        assert refreshes == [(list(universe), self.WITNESS, self.TUE)]
+        assert len(market.requests) == len(universe) + 1
+
+    def test_warm_refresh_of_an_unchanged_day_does_not_rewrite_the_file(
+        self, provider, market, monkeypatch
+    ):
+        """Every write contends with co-running runners on Windows."""
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        self._read(provider, market, now, self.START, self.TUE)
+        writes = MagicMock(wraps=provider._cache.write)
+        monkeypatch.setattr(provider._cache, "write", writes)
+        self._read(provider, market, now, self.START, self.TUE)
+        assert (["TLT"], self.WITNESS, self.TUE) in market.requests
+        writes.assert_not_called()
+
+    def test_unchanged_day_is_recognised_in_a_nanosecond_cache_file(
+        self, provider, market, monkeypatch
+    ):
+        """Files written under pandas 2 store ns timestamps; new frames are us."""
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        self._read(provider, market, now, self.START, self.TUE)
+        old_file = provider._cache.read("TLT", Timeframe.DAY_1)
+        old_file["timestamp"] = old_file["timestamp"].astype("datetime64[ns, UTC]")
+        provider._cache.write("TLT", Timeframe.DAY_1, old_file)
+        stored = provider._cache.read("TLT", Timeframe.DAY_1)["timestamp"].dtype
+        assert str(stored) == "datetime64[ns, UTC]"
+
+        writes = MagicMock(wraps=provider._cache.write)
+        monkeypatch.setattr(provider._cache, "write", writes)
+        self._read(provider, market, now, self.START, self.TUE)
+        writes.assert_not_called()
+
+    def test_polls_before_the_open_do_not_rewrite_the_file(self, provider, market, monkeypatch):
+        """A runner relaunched pre-open polls every minute with nothing new to store."""
+        self._read(provider, market, datetime(2026, 7, 7, 21, tzinfo=UTC), self.START, self.TUE)
+        writes = MagicMock(wraps=provider._cache.write)
+        monkeypatch.setattr(provider._cache, "write", writes)
+        for minute in range(3):
+            pre_open = datetime(2026, 7, 8, 12, minute, tzinfo=UTC)
+            df = self._read(provider, market, pre_open, self.START, self.WED)
+            assert self._on(df, self.TUE)["close"].tolist() == [market.FINAL]
+        writes.assert_not_called()
+
+    def test_warm_refresh_write_failure_serves_cache(self, provider, market, monkeypatch):
+        """A read-only cache directory must not fail a read that used to need no write."""
+        mid_session = datetime(2026, 7, 7, 15, tzinfo=UTC)
+        partial = self._read(provider, market, mid_session, self.START, self.TUE)
+
+        def _read_only(*_args, **_kwargs):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(provider._cache, "write", _read_only)
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        served = self._read(provider, market, now, self.START, self.TUE)
+        pd.testing.assert_frame_equal(served, partial)
+
+    def test_window_starting_before_the_cache_still_refreshes_its_last_day(self, provider, market):
+        """Not a full hit and nothing after the cache to fetch: a Saturday start, or a start
+        before the feed's first bar, as every canonical 2020-01-01 backtest has."""
+        saturday = date(2026, 6, 20)
+        mid_session = datetime(2026, 7, 7, 15, tzinfo=UTC)
+        self._read(provider, market, mid_session, saturday, self.TUE)
+        later = datetime(2026, 7, 20, 21, tzinfo=UTC)
+        df = self._read(provider, market, later, saturday, self.TUE)
+        assert self._on(df, self.TUE)["close"].tolist() == [market.FINAL]
+
+    @pytest.mark.parametrize(
+        "error", [requests.exceptions.ConnectionError("offline"), _make_429_api_error()]
+    )
+    def test_warm_refresh_failure_serves_cache(self, provider, market, monkeypatch, error):
+        """Offline backtests on a warm cache must keep working."""
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        warm = self._read(provider, market, now, self.START, self.TUE)
+        market.error = error
+        served = self._read(provider, market, now, self.START, self.TUE)
+        pd.testing.assert_frame_equal(served, warm)
+
+    def test_warm_refresh_cache_contention_serves_fresh_bars(self, provider, market, monkeypatch):
+        """Same fail-soft contract as the main fetch path (2026-07-23)."""
+        from milodex.data.cache import CacheWriteContentionError
+
+        self._read(provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE)
+
+        def _contended(*_args, **_kwargs):
+            raise CacheWriteContentionError("held open")
+
+        monkeypatch.setattr(provider._cache, "merge", _contended)
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        df = self._read(provider, market, now, self.START, self.TUE)
+        assert self._on(df, self.TUE)["close"].tolist() == [market.FINAL]
+
+    @pytest.mark.parametrize("factor", [0.9965, 0.5], ids=["dividend", "split"])
+    @pytest.mark.parametrize("timeframe", [Timeframe.DAY_1, Timeframe.MINUTE_5])
+    def test_runner_reads_never_change_history_after_an_ex_date(
+        self, provider, market, timeframe, factor
+    ):
+        """The at-open drain re-evaluates yesterday's signal on this history.
+
+        A re-adjusted bar among un-adjusted ones looks like a price move that never happened
+        and discards a queued exit. The days after the ex-date matter too: by then the ex-date
+        itself is a completed day that agrees, which vouches for nothing before it.
+        """
+        evening = datetime(2026, 7, 7, 21, tzinfo=UTC)
+        self._read(provider, market, evening, self.START, self.TUE, timeframe)
+        market.ex_date, market.factor = self.WED, factor
+        for day in (8, 9, 10, 13, 14, 15, 16, 17):
+            before = provider._cache.read("TLT", timeframe)
+            for at in (
+                datetime(2026, 7, day, 13, 31, tzinfo=UTC),
+                datetime(2026, 7, day, 21, tzinfo=UTC),
+            ):
+                served = self._read(provider, market, at, self.START, at.date(), timeframe)
+                history = served[served["timestamp"] <= before["timestamp"].max()]
+                pd.testing.assert_frame_equal(history.reset_index(drop=True), before)
+            assert set(self._on(served, at.date())["close"]) == {market.FINAL}
+
+    def test_partial_day_after_an_ex_date_is_completed_without_touching_earlier_days(
+        self, provider, market
+    ):
+        """The ex-date itself agrees, so the partial day after it can be replaced safely."""
+        market.ex_date, market.factor = self.WED, 0.9965
+        self._read(provider, market, datetime(2026, 7, 7, 21, tzinfo=UTC), self.START, self.TUE)
+        self._read(provider, market, datetime(2026, 7, 8, 21, tzinfo=UTC), self.START, self.WED)
+        thursday, friday = date(2026, 7, 9), date(2026, 7, 10)
+        self._read(provider, market, datetime(2026, 7, 9, 15, tzinfo=UTC), self.START, thursday)
+        served = self._read(
+            provider, market, datetime(2026, 7, 10, 21, tzinfo=UTC), self.START, friday
+        )
+        assert set(served["close"]) == {market.FINAL}
+
+    @pytest.mark.parametrize("timeframe", [Timeframe.DAY_1, Timeframe.MINUTE_5])
+    def test_partial_ex_date_is_completed_the_next_day(self, provider, market, timeframe):
+        """Every completed day differs then. Only the ex-date's own open shows that the partial
+        bar is already on the new adjustment."""
+        evening = datetime(2026, 7, 7, 21, tzinfo=UTC)
+        self._read(provider, market, evening, self.START, self.TUE, timeframe)
+        market.ex_date, market.factor = self.WED, 0.9965
+        at_open = datetime(2026, 7, 8, 13, 31, tzinfo=UTC)
+        self._read(provider, market, at_open, self.START, self.WED, timeframe)
+
+        thursday = date(2026, 7, 9)
+        next_evening = datetime(2026, 7, 9, 21, tzinfo=UTC)
+        served = self._read(provider, market, next_evening, self.START, thursday, timeframe)
+        assert set(served["close"]) == {market.FINAL}
+        assert len(self._on(served, self.WED)) == len(self._on(served, thursday))
+
+    def test_partial_day_before_an_ex_date_is_not_re_adjusted(self, provider, market):
+        """Its open differs: replacing it would put the dividend one day too early."""
+        self._read(provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE)
+        before = provider._cache.read("TLT", Timeframe.DAY_1)
+        market.ex_date, market.factor = self.WED, 0.9965
+        evening = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        served = self._read(provider, market, evening, self.START, self.WED)
+        history = served[served["timestamp"] <= before["timestamp"].max()]
+        pd.testing.assert_frame_equal(history.reset_index(drop=True), before)
+
+    def test_bar_cached_at_the_open_is_replaced_by_the_close_the_same_day(self, provider, market):
+        """The drain reads at the open; the evening evaluation must not see that price."""
+        self._read(provider, market, datetime(2026, 7, 7, 21, tzinfo=UTC), self.START, self.TUE)
+        at_open = datetime(2026, 7, 8, 13, 31, tzinfo=UTC)
+        self._read(provider, market, at_open, self.START, self.WED)
+        after_close = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        served = self._read(provider, market, after_close, self.START, self.WED)
+        stored = provider._cache.read("TLT", Timeframe.DAY_1)
+        for frame in (served, stored):
+            assert self._on(frame, self.WED)["close"].tolist() == [market.FINAL]
+
+    def test_corrected_open_does_not_freeze_today(self, provider, market):
+        """On an ex-date nothing cached agrees except today's open, and that can be corrected."""
+        self._read(provider, market, datetime(2026, 7, 7, 21, tzinfo=UTC), self.START, self.TUE)
+        market.ex_date, market.factor = self.WED, 0.9965
+        at_open = datetime(2026, 7, 8, 13, 31, tzinfo=UTC)
+        self._read(provider, market, at_open, self.START, self.WED)
+        market.OPEN = 89.5
+        after_close = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        served = self._read(provider, market, after_close, self.START, self.WED)
+        assert self._on(served, self.WED)["close"].tolist() == [market.FINAL]
+
+    def test_warm_refresh_returns_the_whole_window(self, provider, market):
+        now = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        cold = self._read(provider, market, now, self.START, self.TUE)
+        warm = self._read(provider, market, now, self.START, self.TUE)
+        pd.testing.assert_frame_equal(warm, cold)
+
+    def test_unchanged_poll_ends_a_contention_streak(self, provider, market, monkeypatch):
+        """A co-running runner stored the bars first, so the file is current again."""
+        self._read(provider, market, datetime(2026, 7, 7, 21, tzinfo=UTC), self.START, self.TUE)
+        provider._cache_contention_streaks["TLT"] = 3
+        pre_open = datetime(2026, 7, 8, 12, tzinfo=UTC)
+        self._read(provider, market, pre_open, self.START, self.WED)
+        assert provider._cache_contention_streaks == {}
+
+    def test_holiday_gap_does_not_refetch_the_next_cached_session(self, provider, market):
+        """A holiday stays missing, so its gap is fetched on every in-session poll. Reading the
+        next session with it re-adjusted that one day after a dividend."""
+        self._read(provider, market, datetime(2026, 7, 8, 21, tzinfo=UTC), self.START, self.WED)
+        self._drop_day(provider, date(2026, 7, 3))
+        market.ex_date, market.factor = self.WED, 0.9965
+        market.requests.clear()
+        self._read(provider, market, datetime(2026, 7, 8, 21, 1, tzinfo=UTC), self.START, self.WED)
+        assert (["TLT"], date(2026, 7, 3), date(2026, 7, 5)) in market.requests
+        assert not any(first <= self.MON <= last for _, first, last in market.requests)
+
+    @pytest.mark.parametrize(
+        "end", [date(2026, 7, 7), date(2026, 7, 12)], ids=["weekday", "sunday"]
+    )
+    @pytest.mark.parametrize("start", [START, date(2026, 6, 20)], ids=["warm", "before-cache"])
+    def test_historical_read_after_a_split_is_readjusted_as_a_whole(
+        self, provider, market, start, end
+    ):
+        """No window shape may re-adjust only the bars it happened to refetch."""
+        later = datetime(2026, 7, 13, 21, tzinfo=UTC)
+        self._read(provider, market, later, start, end)
+        market.ex_date, market.factor = date(2026, 7, 14), 0.5
+        for _ in range(2):
+            after_split = datetime(2026, 7, 20, 21, tzinfo=UTC)
+            df = self._read(provider, market, after_split, start, end)
+            assert set(df["close"]) == {market.FINAL * 0.5}
+
+    def test_failed_heal_keeps_one_adjustment(self, provider, market, monkeypatch):
+        """One re-adjusted bar at the end of an old series is worse than an old series."""
+        later = datetime(2026, 7, 13, 21, tzinfo=UTC)
+        sunday = date(2026, 7, 12)
+        before = self._read(provider, market, later, self.START, sunday)
+        market.ex_date, market.factor = date(2026, 7, 14), 0.5
+        monkeypatch.setattr(provider, "_heal_stale_adjustment", lambda *_a, **_k: None)
+        after_split = datetime(2026, 7, 20, 21, tzinfo=UTC)
+        for end in (sunday, date(2026, 7, 10)):
+            served = self._read(provider, market, after_split, self.START, end)
+            pd.testing.assert_frame_equal(served, before)
+
+    @staticmethod
+    def _drop_day(provider, day):
+        frame = provider._cache.read("TLT", Timeframe.DAY_1)
+        kept = frame[pd.to_datetime(frame["timestamp"]).dt.date != day].reset_index(drop=True)
+        provider._cache.write("TLT", Timeframe.DAY_1, kept)
+
+    def test_one_bad_completed_day_does_not_block_the_refresh(self, provider, market):
+        """Caches from before this rule hold partial days that differ for another reason."""
+        self._read(provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE)
+        frame = provider._cache.read("TLT", Timeframe.DAY_1)
+        monday = pd.to_datetime(frame["timestamp"]).dt.date == self.MON
+        frame.loc[monday, "close"] = market.PARTIAL
+        provider._cache.write("TLT", Timeframe.DAY_1, frame)
+        evening = datetime(2026, 7, 8, 21, tzinfo=UTC)
+        df = self._read(provider, market, evening, self.START, self.WED)
+        assert set(df["close"]) == {market.FINAL}
+
+    @pytest.mark.parametrize(
+        ("now", "end"),
+        [
+            (datetime(2026, 8, 5, 21, tzinfo=UTC), date(2026, 8, 5)),
+            (datetime(2026, 8, 5, 21, tzinfo=UTC), date(2026, 8, 3)),
+        ],
+        ids=["end-today", "end-past"],
+    )
+    def test_window_starting_after_the_cache_leaves_no_hole(self, provider, market, now, end):
+        """After a long idle the window no longer overlaps the cache. Skipping the days in
+        between would bury the partial day under a later one and leave an interior gap."""
+        self._read(provider, market, datetime(2026, 7, 7, 15, tzinfo=UTC), self.START, self.TUE)
+        self._read(provider, market, now, date(2026, 7, 20), end)
+        cached = provider._cache.read("TLT", Timeframe.DAY_1)
+        days = pd.to_datetime(cached["timestamp"]).dt.date.tolist()
+        assert days == [d.date() for d in pd.bdate_range(self.START, end)]
+        assert self._on(cached, self.TUE)["close"].tolist() == [market.FINAL]
+
+    def test_window_ending_before_the_cache_leaves_no_hole(self, provider, market):
+        now = datetime(2026, 7, 7, 21, tzinfo=UTC)
+        self._read(provider, market, now, self.START, self.TUE)
+        early = date(2026, 5, 4)
+        df = self._read(provider, market, now, early, date(2026, 5, 15))
+        assert len(df) == 10
+        cached = provider._cache.read("TLT", Timeframe.DAY_1)
+        days = pd.to_datetime(cached["timestamp"]).dt.date.tolist()
+        assert days == [d.date() for d in pd.bdate_range(early, self.TUE)]

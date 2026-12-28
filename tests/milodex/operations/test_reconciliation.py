@@ -28,6 +28,7 @@ from milodex.operations.reconciliation import (
     incident_reason_codes,
     latest_readiness,
     local_open_orders_from_trades,
+    resolve_position,
     run_reconciliation,
     stale_pending_attempt_warnings,
 )
@@ -304,9 +305,11 @@ def test_local_open_orders_terminal_after_as_of_keeps_point_in_time_open():
 # resolve_position. See docs/incidents/2026-05-29-runner-fleet-oom-freeze.md.
 # ---------------------------------------------------------------------------
 
+from dataclasses import replace  # noqa: E402
+
 import pytest  # noqa: E402
 
-from milodex.broker import BrokerError  # noqa: E402
+from milodex.broker import BrokerError, OrderNotFoundError  # noqa: E402
 from milodex.broker.models import (  # noqa: E402
     AccountInfo,
     Order,
@@ -327,9 +330,10 @@ _SYNC_NOW = datetime(2026, 5, 29, 18, 0, tzinfo=UTC)
 class _OrderSyncBroker:
     """Connected broker with NO open orders/positions; get_order scripted per id."""
 
-    def __init__(self, order_status=None, raise_ids=()):
+    def __init__(self, order_status=None, raise_ids=(), error=OrderNotFoundError):
         self._order_status = order_status or {}
         self._raise_ids = set(raise_ids)
+        self._error = error
 
     def get_account(self):
         return AccountInfo(
@@ -351,7 +355,7 @@ class _OrderSyncBroker:
 
     def get_order(self, order_id):
         if order_id in self._raise_ids:
-            raise BrokerError(f"order {order_id} not found")
+            raise self._error(f"get_order({order_id}) failed")
         status = self._order_status.get(order_id, OrderStatus.CANCELLED)
         return Order(
             id=order_id,
@@ -471,6 +475,38 @@ def test_sync_not_found_records_cancelled(tmp_path):
     assert _local_open_count(store) == 0
 
 
+def test_sync_leaves_an_order_open_when_the_lookup_fails(tmp_path):
+    """One 5xx used to record a filled order as cancelled, for good: a closed order is
+    never looked up again. The next sync must still see it and record the fill."""
+    store = EventStore(tmp_path / "m.db")
+    _seed_open_paper_order(store, broker_order_id="ord-down", side="buy", quantity=5.0)
+    _seed_open_paper_order(store, broker_order_id="ord-ok", symbol="QQQ")
+    broker = _OrderSyncBroker(raise_ids={"ord-down"}, error=BrokerError)
+    result = sync_local_only_orders(event_store=store, broker=broker, reason="r", now=_SYNC_NOW)
+    assert [s.broker_order_id for s in result.synced] == ["ord-ok"]
+    assert [(s.broker_order_id, s.recorded_status) for s in result.skipped] == [
+        ("ord-down", "lookup_failed")
+    ]
+    assert _local_open_count(store) == 1
+
+    recovered = _OrderSyncBroker(order_status={"ord-down": OrderStatus.FILLED})
+    again = sync_local_only_orders(event_store=store, broker=recovered, reason="r", now=_SYNC_NOW)
+    assert [s.recorded_status for s in again.synced] == ["filled"]
+
+
+def test_sync_warns_when_a_cancelled_order_had_partly_filled(tmp_path):
+    """The ledger has no partial fills, so the operator must hear about the shares it loses."""
+    store = EventStore(tmp_path / "m.db")
+    _seed_open_paper_order(store, broker_order_id="ord-1", side="buy", quantity=10.0)
+    broker = _OrderSyncBroker(order_status={"ord-1": OrderStatus.CANCELLED})
+    whole = broker.get_order
+    broker.get_order = lambda oid: replace(whole(oid), quantity=10.0, filled_quantity=4.0)
+    result = sync_local_only_orders(event_store=store, broker=broker, reason="r", now=_SYNC_NOW)
+    assert [s.recorded_status for s in result.synced] == ["cancelled"]
+    assert len(result.adjustment_warnings) == 1
+    assert "4 of 10 shares filled" in result.adjustment_warnings[0]
+
+
 def test_sync_skips_partially_filled_and_pending(tmp_path):
     store = EventStore(tmp_path / "m.db")
     _seed_open_paper_order(store, broker_order_id="ord-pf")
@@ -522,6 +558,27 @@ def test_sync_blocks_filled_when_offsetting_adjustment_exists(tmp_path):
         event_store=store, broker=_OrderSyncBroker(), persist=False, now=_SYNC_NOW
     )
     assert not any(r.symbol == "SPY" and r.kind == "qty_mismatch" for r in res.position_rows)
+
+
+def test_sync_closes_an_unfilled_order_even_after_a_manual_correction(tmp_path):
+    """Leaving it open keeps shares in the strategy's ledger that the account does not hold,
+    and its next exit would sell them short. The account-level drift this reopens is visible
+    and a second resolve-position clears it."""
+    store = EventStore(tmp_path / "m.db")
+    _seed_open_paper_order(store, broker_order_id="ord-1", side="buy", quantity=10.0)
+    broker = _OrderSyncBroker(order_status={"ord-1": OrderStatus.CANCELLED})
+
+    def resolve():
+        resolve_position(
+            event_store=store, broker=broker, symbol="SPY", reason="never filled", now=_SYNC_NOW
+        )
+
+    resolve()
+    result = sync_local_only_orders(event_store=store, broker=broker, reason="r", now=_SYNC_NOW)
+    assert [s.recorded_status for s in result.synced] == ["cancelled"]
+    resolve()
+    after = run_reconciliation(event_store=store, broker=broker, persist=False, now=_SYNC_NOW)
+    assert after.reconciliation_clean
 
 
 def test_sync_requires_reason(tmp_path):

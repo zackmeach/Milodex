@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import signal
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -22,8 +24,11 @@ from milodex.broker.models import (
 from milodex.core.event_store import EventStore, ExplanationEvent, TradeEvent
 from milodex.data import DataConnectivityError
 from milodex.execution import ExecutionService
-from milodex.execution.models import ExecutionStatus
+from milodex.execution.models import ExecutionStatus, TradeIntent
 from milodex.execution.state import KillSwitchStateStore
+from milodex.operations.reconciliation import latest_readiness
+from milodex.strategies.base import DecisionReasoning, StrategyDecision
+from milodex.strategies.loader import compute_config_hash
 from milodex.strategies.runner import StrategyRunner
 
 
@@ -2190,6 +2195,308 @@ def test_daily_pre_open_stale_bar_does_not_lock_in(
 
 
 # ---------------------------------------------------------------------------
+# One daily runner process left running across sessions
+# ---------------------------------------------------------------------------
+
+
+class _DailyWeek:
+    """Drives one daily runner through real sessions, polling like the live loop."""
+
+    WARMUP = date(2026, 6, 1)
+    HOLIDAYS = (date(2026, 6, 19), date(2026, 7, 3))
+
+    def __init__(self, runner, broker, provider) -> None:
+        self.runner, self.broker, self.provider = runner, broker, provider
+        self.clock = datetime(2026, 7, 1, 13, 0, tzinfo=UTC)
+        self.evaluated: list[date] = []
+        runner._now = lambda: self.clock
+        evaluate = runner._loaded.strategy.evaluate
+
+        def _spy(bars, context):
+            self.evaluated.append(bars.latest().timestamp.date())
+            return evaluate(bars, context)
+
+        runner._loaded.strategy.evaluate = _spy
+
+    def publish(self, day: date) -> None:
+        """The feed now serves daily bars through ``day``."""
+        for symbol in ("SPY", "SHY"):
+            self.provider._bars_by_symbol[symbol] = build_session_barset(
+                self.WARMUP, day, self.HOLIDAYS
+            )
+
+    def poll(self, at: datetime, *, market_open: bool, cycles: int = 1) -> int:
+        """Run ``cycles`` one-minute polls from ``at``; return how many bar fetches they made."""
+        self.broker._market_open = market_open
+        before = len(self.provider.get_bars_calls)
+        for minute in range(cycles):
+            self.clock = at + timedelta(minutes=minute)
+            self.runner.run_cycle()
+        return len(self.provider.get_bars_calls) - before
+
+    def session(self, day: date) -> int:
+        """Open, publish ``day``'s bar, close; return the post-close fetch count."""
+        self.poll(datetime(day.year, day.month, day.day, 15, tzinfo=UTC), market_open=True)
+        self.publish(day)
+        after_close = datetime(day.year, day.month, day.day, 20, 1, tzinfo=UTC)
+        return self.poll(after_close, market_open=False, cycles=10)
+
+
+@pytest.fixture()
+def daily_week(tmp_path: Path, strategy_config_dir: Path, risk_defaults_file: Path):
+    runner, broker, provider, event_store = _build_lockin_runner(
+        tmp_path=tmp_path,
+        strategy_config_dir=strategy_config_dir,
+        risk_defaults_file=risk_defaults_file,
+    )
+    return _DailyWeek(runner, broker, provider), event_store
+
+
+def _queued_sides(event_store) -> list[tuple[str, str]]:
+    """``(trading_session, side)`` of every queued-intent row ever written, any status."""
+    statuses = ("queued", "consumed", "dropped", "obsolete", "expired")
+    rows = [q for s in statuses for q in event_store.list_queued_intents_by_status(s)]
+    return sorted((q.trading_session, q.side) for q in rows)
+
+
+def test_daily_runner_left_running_evaluates_every_session(daily_week):
+    """The watermark of session 1 must not silence sessions 2 and 3.
+
+    Before the fix the closed-market early-out tested only that a watermark existed, so a
+    runner left up after its first lock-in polled forever without fetching or evaluating.
+    The week crosses a holiday and a weekend: Thu 07-02, Mon 07-06, Tue 07-07.
+    """
+    week, event_store = daily_week
+    sessions = [date(2026, 7, 2), date(2026, 7, 6), date(2026, 7, 7)]
+    fetches = []
+    for day in sessions:
+        fetches.append(week.session(day))
+        assert week.runner._last_processed_bar_at.date() == day
+
+    # Two polls each: first observation, then the confirming fetch. Nothing after that.
+    assert fetches == [2, 2, 2]
+    assert sorted(set(week.evaluated)) == sessions
+    assert _queued_sides(event_store) == [(d.isoformat(), "buy") for d in sessions]
+
+
+def test_daily_runner_left_running_queues_an_exit_decided_on_a_later_day(daily_week):
+    """The costly case: a lot bought on day 1 whose exit signal first appears on day 2."""
+    from milodex.execution.models import TradeIntent
+    from milodex.strategies.base import DecisionReasoning, StrategyDecision
+
+    week, event_store = daily_week
+
+    def _buy_then_sell(bars, _context):
+        first = bars.latest().timestamp.date() == date(2026, 7, 6)
+        intent = TradeIntent(
+            symbol="SPY",
+            side=OrderSide.BUY if first else OrderSide.SELL,
+            quantity=1.0,
+            order_type=OrderType.MARKET,
+        )
+        return StrategyDecision(
+            intents=[intent], reasoning=DecisionReasoning(rule="t", narrative="t")
+        )
+
+    week.runner._loaded.strategy.evaluate = _buy_then_sell
+    week.session(date(2026, 7, 6))
+    week.publish(date(2026, 7, 7))
+    week.poll(datetime(2026, 7, 7, 20, 1, tzinfo=UTC), market_open=False, cycles=10)
+    assert _queued_sides(event_store) == [("2026-07-06", "buy"), ("2026-07-07", "sell")]
+
+
+def test_daily_runner_makes_no_fetch_between_sessions(daily_week):
+    """Holiday, weekend and pre-open polls stay free once the last session is evaluated."""
+    week, _ = daily_week
+    week.session(date(2026, 7, 2))
+    for at in (
+        datetime(2026, 7, 3, 2, 0, tzinfo=UTC),  # Thursday evening ET
+        datetime(2026, 7, 3, 20, 30, tzinfo=UTC),  # holiday, after a normal close time
+        datetime(2026, 7, 5, 20, 30, tzinfo=UTC),  # Sunday
+        datetime(2026, 7, 6, 13, 0, tzinfo=UTC),  # Monday pre-open
+    ):
+        assert week.poll(at, market_open=False, cycles=5) == 0
+
+
+def test_daily_runner_that_never_saw_the_open_still_evaluates_the_close(daily_week):
+    """A machine asleep through the whole session: no open-market poll ever happened."""
+    week, _ = daily_week
+    week.session(date(2026, 7, 6))
+    week.publish(date(2026, 7, 7))
+    week.poll(datetime(2026, 7, 7, 20, 30, tzinfo=UTC), market_open=False, cycles=3)
+    assert week.runner._last_processed_bar_at.date() == date(2026, 7, 7)
+
+
+def test_daily_runner_alerts_when_the_next_session_has_no_bar(daily_week):
+    """A feed outage on day 2 leaves the already-processed day-1 bar as the newest one.
+
+    That must raise the same stale-data alert a fresh launch does, once, and clear when the
+    bar arrives.
+    """
+    week, event_store = daily_week
+    week.session(date(2026, 7, 6))
+    week.poll(datetime(2026, 7, 7, 20, 1, tzinfo=UTC), market_open=False, cycles=5)
+
+    alerts = event_store.list_operator_alerts(alert_type="stale_market_data_idle")
+    assert [a.context_json["stale_bar_session_date"] for a in alerts] == ["2026-07-06"]
+    assert alerts[0].context_json["expected_session_date"] == "2026-07-07"
+    assert week.runner._last_processed_bar_at.date() == date(2026, 7, 6)
+
+    week.publish(date(2026, 7, 7))
+    week.poll(datetime(2026, 7, 7, 20, 10, tzinfo=UTC), market_open=False, cycles=3)
+    assert week.runner._last_processed_bar_at.date() == date(2026, 7, 7)
+    assert len(event_store.list_operator_alerts(alert_type="stale_market_data_idle")) == 1
+
+
+def test_multi_day_feed_outage_alerts_once_per_missing_session(daily_week):
+    week, event_store = daily_week
+    week.session(date(2026, 7, 6))
+    for day in (7, 8):
+        week.poll(datetime(2026, 7, day, 20, 1, tzinfo=UTC), market_open=False, cycles=5)
+    alerts = event_store.list_operator_alerts(alert_type="stale_market_data_idle")
+    assert sorted(a.context_json["expected_session_date"] for a in alerts) == [
+        "2026-07-07",
+        "2026-07-08",
+    ]
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [datetime(2026, 7, 7, 13, 0, tzinfo=UTC), datetime(2026, 7, 5, 16, 0, tzinfo=UTC)],
+    ids=["pre-open", "weekend"],
+)
+def test_launch_with_a_complete_feed_raises_no_alert(daily_week, launch):
+    """The newest bar is the latest completed session's: nothing is stale, nothing was missed."""
+    week, event_store = daily_week
+    week.publish(date(2026, 7, 6) if launch.day == 7 else date(2026, 7, 2))
+    week.runner._started_at = launch
+    week.poll(launch, market_open=False, cycles=3)
+    assert event_store.list_operator_alerts() == []
+    assert week.runner._last_processed_bar_at is None
+
+
+def test_runner_that_slept_through_the_evening_reports_the_missed_session(daily_week):
+    """Tuesday's bar is complete and current, but its day is over: a skipped session, not a
+    stale feed. Reporting it as stale also hid a real outage the next evening."""
+    week, event_store = daily_week
+    week.runner._started_at = datetime(2026, 7, 6, 13, 0, tzinfo=UTC)
+    week.session(date(2026, 7, 6))
+    week.publish(date(2026, 7, 7))
+    week.poll(datetime(2026, 7, 8, 6, 0, tzinfo=UTC), market_open=False, cycles=5)
+    missed = event_store.list_operator_alerts(alert_type="daily_session_missed")
+    assert [a.context_json["missed_session_date"] for a in missed] == ["2026-07-07"]
+    assert event_store.list_operator_alerts(alert_type="stale_market_data_idle") == []
+    assert week.runner._last_processed_bar_at.date() == date(2026, 7, 6)
+
+    week.poll(datetime(2026, 7, 8, 20, 1, tzinfo=UTC), market_open=False, cycles=5)
+    stale = event_store.list_operator_alerts(alert_type="stale_market_data_idle")
+    assert [a.context_json["expected_session_date"] for a in stale] == ["2026-07-08"]
+
+
+@pytest.mark.parametrize("slept_through", [1, 2])
+def test_missed_session_is_reported_when_the_runner_wakes_with_the_market_open(
+    daily_week, slept_through
+):
+    week, event_store = daily_week
+    week.runner._started_at = datetime(2026, 7, 6, 13, 0, tzinfo=UTC)
+    week.session(date(2026, 7, 6))
+    last_missed = date(2026, 7, 6 + slept_through)
+    week.publish(last_missed)
+    wakes = datetime(2026, 7, 7 + slept_through, 14, 0, tzinfo=UTC)
+    week.poll(wakes, market_open=True, cycles=5)
+    missed = event_store.list_operator_alerts(alert_type="daily_session_missed")
+    assert [a.context_json for a in missed] == [
+        {
+            "missed_session_date": last_missed.isoformat(),
+            "last_evaluated_session_date": "2026-07-06",
+        }
+    ]
+
+
+def _edit_config(runner) -> None:
+    path = Path(runner._loaded.config.path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("version: 1", "version: 1\n  note: edited"), encoding="utf-8")
+    assert compute_config_hash(path) != runner._loaded.context.config_hash
+
+
+def _drainable(week, event_store) -> list[str]:
+    rows = event_store.get_active_queued_intents(
+        week.runner._strategy_id, now=week.clock, running_session_id=week.runner.session_id
+    )
+    return [row.side for row in rows]
+
+
+@pytest.mark.parametrize(("side", "sendable"), [("buy", False), ("sell", True)])
+def test_config_edited_while_running_holds_back_entries_but_not_exits(daily_week, side, sendable):
+    """I-7: an entry replays against the config it was decided under, or not at all. An exit
+    must stay sendable, or an edit would lock the position in until someone relaunches."""
+    week, event_store = daily_week
+    intent = TradeIntent(
+        symbol="SPY", side=OrderSide(side), quantity=1.0, order_type=OrderType.MARKET
+    )
+    week.runner._loaded.strategy.evaluate = lambda bars, context: StrategyDecision(
+        intents=[intent], reasoning=DecisionReasoning(rule="t", narrative="t")
+    )
+    _edit_config(week.runner)
+    week.session(date(2026, 7, 6))
+    assert _queued_sides(event_store) == [("2026-07-06", side)]
+    assert _drainable(week, event_store) == ([side] if sendable else [])
+
+
+def test_config_edit_is_reported_once_and_before_the_open_it_affects(daily_week, monkeypatch):
+    """Edited after the entry was queued, so the drain is about to drop it."""
+    from milodex.strategies import runner as runner_module
+
+    week, event_store = daily_week
+    week.session(date(2026, 7, 6))
+
+    def poll_with_unreadable_file(at):
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(runner_module, "compute_config_hash_or_none", lambda _path: None)
+            week.poll(at, market_open=False)
+
+    poll_with_unreadable_file(datetime(2026, 7, 6, 22, tzinfo=UTC))
+    assert event_store.list_operator_alerts(alert_type="runner_config_changed") == []
+
+    _edit_config(week.runner)
+    week.poll(datetime(2026, 7, 7, 13, 31, tzinfo=UTC), market_open=True, cycles=3)
+    poll_with_unreadable_file(datetime(2026, 7, 7, 13, 40, tzinfo=UTC))
+    alerts = event_store.list_operator_alerts(alert_type="runner_config_changed")
+    assert len(alerts) == 1
+    assert "promotion freeze" in alerts[0].summary
+
+    path = Path(week.runner._loaded.config.path)
+    edited = path.read_text(encoding="utf-8")
+    for text in (edited.replace("\n  note: edited", ""), edited):  # undone, then applied again
+        path.write_text(text, encoding="utf-8")
+        week.poll(datetime(2026, 7, 7, 14, tzinfo=UTC), market_open=True)
+    assert len(event_store.list_operator_alerts(alert_type="runner_config_changed")) == 2
+
+
+def test_lockin_left_pending_does_not_waive_stability_for_the_next_bar(daily_week):
+    """Interrupted after one observation, the old start time looks past the max wait.
+
+    The next session's first post-close fetch must still wait for a confirming one.
+    """
+    week, _ = daily_week
+    week.publish(date(2026, 7, 6))
+    week.poll(datetime(2026, 7, 6, 20, 1, tzinfo=UTC), market_open=False)
+    week.publish(date(2026, 7, 7))
+    week.poll(datetime(2026, 7, 7, 20, 1, tzinfo=UTC), market_open=False)
+    assert week.runner._last_processed_bar_at is None
+    week.poll(datetime(2026, 7, 7, 20, 2, tzinfo=UTC), market_open=False)
+    assert week.runner._last_processed_bar_at.date() == date(2026, 7, 7)
+
+
+def test_daily_runner_fetches_when_the_calendar_has_no_answer(daily_week):
+    """Past the committed table the gate cannot prove the day is done, so it must not skip."""
+    week, _ = daily_week
+    week.runner._last_processed_bar_at = datetime(2035, 1, 2, 5, tzinfo=UTC)
+    assert week.poll(datetime(2035, 1, 3, 21, 30, tzinfo=UTC), market_open=False) == 1
+
+
+# ---------------------------------------------------------------------------
 # M4 PR-1: the daily stale-bar decline must be operator-observable
 # ---------------------------------------------------------------------------
 
@@ -2200,8 +2507,8 @@ def _make_stale_daily_runner(
     strategy_config_dir: Path,
     risk_defaults_file: Path,
 ):
-    """A post-close daily runner whose clock is +2 days past the latest bar, so
-    the latest available bar is a PRIOR session's close (the stale-decline case).
+    """A post-close daily runner whose clock is a week past the latest bar, so on any
+    weekday the feed lacks at least one completed session (the stale-decline case).
     Returns (runner, event_store, fake_now) where fake_now is a 1-element list
     holding the mutable clock."""
     runner, _, provider, event_store = _build_lockin_runner(
@@ -2211,7 +2518,7 @@ def _make_stale_daily_runner(
         market_open=False,
     )
     latest_ts = provider._bars_by_symbol["SPY"].latest().timestamp
-    fake_now = [latest_ts.to_pydatetime() + timedelta(days=2)]
+    fake_now = [latest_ts.to_pydatetime() + timedelta(days=7)]
     runner._now = lambda: fake_now[0]
     return runner, event_store, fake_now
 
@@ -3609,12 +3916,24 @@ def test_runner_run_writes_interrupted_exit_reason_on_keyboard_interrupt(
 # --- Spec B: market-hours gate before fetch ---
 
 
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 7, 2, 20, 30, tzinfo=UTC),  # Thursday, right after lock-in
+        datetime(2026, 7, 3, 2, 0, tzinfo=UTC),  # Thursday evening ET, Friday in UTC
+        datetime(2026, 7, 3, 21, 0, tzinfo=UTC),  # Friday, Independence Day observed
+        datetime(2026, 7, 5, 16, 0, tzinfo=UTC),  # Sunday
+        datetime(2026, 7, 6, 13, 0, tzinfo=UTC),  # Monday pre-open
+    ],
+    ids=["post-close", "et-evening", "holiday", "weekend", "pre-open"],
+)
 def test_runner_market_gate_skips_fetch_when_closed_and_watermark_set(
     tmp_path: Path,
     strategy_config_dir: Path,
     risk_defaults_file: Path,
+    now: datetime,
 ):
-    """No fetch when market is closed AND watermark is already advanced.
+    """No fetch when market is closed AND the latest session is already evaluated.
 
     Post-close idle polling (weekends, holidays, after lockin) must not
     call _fetch_bars_by_symbol at all.
@@ -3626,8 +3945,9 @@ def test_runner_market_gate_skips_fetch_when_closed_and_watermark_set(
         market_open=False,
     )
 
-    # Manually advance the watermark to simulate the lockin having completed.
-    runner._last_processed_bar_at = datetime(2026, 5, 7, 21, 0, 0, tzinfo=UTC)
+    # Manually advance the watermark to simulate Thursday's lockin having completed.
+    runner._last_processed_bar_at = datetime(2026, 7, 2, 4, 0, 0, tzinfo=UTC)
+    runner._now = lambda: now
 
     initial_fetch_count = len(provider.get_bars_calls)
     result = runner.run_cycle()
@@ -4375,3 +4695,174 @@ def test_kill_switch_shutdown_does_not_sync(
     assert run.exit_reason == "kill_switch"
     assert kill_switch_store.get_state().active is True
     assert broker.cancel_all_orders_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# NY-day rollover of a runner left up overnight, after it traded
+# ---------------------------------------------------------------------------
+
+_DAY_1 = datetime(2026, 7, 7, 18, 0, tzinfo=UTC)
+_DAY_2 = datetime(2026, 7, 8, 4, 1, tzinfo=UTC)  # 00:01 ET
+
+
+@pytest.fixture()
+def traded_yesterday(tmp_path: Path, strategy_config_dir: Path, risk_defaults_file: Path):
+    """Runner that reconciled on day 1 and then bought 1 SHY, filled at the broker.
+
+    Yields it on day 2, before its first poll there.
+    """
+    broker = _ScriptedGetOrderBroker(
+        account=_account_10k(), order_status={"mine-1": OrderStatus.FILLED}
+    )
+    runner, event_store, _ = _build_shutdown_runner(
+        tmp_path, strategy_config_dir, risk_defaults_file, broker
+    )
+    runner._now = lambda: _DAY_1
+    runner.run_cycle()
+    _seed_local_open_paper_order(
+        event_store, broker_order_id="mine-1", session_id=runner.session_id
+    )
+    broker.positions = [
+        Position(
+            symbol="SHY",
+            quantity=1.0,
+            avg_entry_price=10.0,
+            current_price=10.0,
+            market_value=10.0,
+            unrealized_pnl=0.0,
+            unrealized_pnl_pct=0.0,
+        )
+    ]
+    runner._now = lambda: _DAY_2
+    return runner, broker, event_store
+
+
+def test_rollover_after_a_fill_leaves_entries_allowed(traded_yesterday):
+    """Yesterday's fill is still ``submitted`` here. Unsynced, it read as drift and vetoed
+    every entry on the account from the second day on."""
+    runner, _, event_store = traded_yesterday
+    runner.run_cycle()
+    assert latest_readiness(event_store).ready
+    assert [t.status for t in event_store.list_trades()] == ["submitted", "filled"]
+
+
+def test_rollover_still_reports_real_drift(traded_yesterday):
+    """Syncing order status must not explain away a position the broker does not hold."""
+    runner, broker, event_store = traded_yesterday
+    broker.positions = []
+    for _ in range(3):
+        runner.run_cycle()
+    assert latest_readiness(event_store).reason_code == "reconciliation_drift"
+
+
+def test_rollover_rechecks_until_a_sibling_has_synced(traded_yesterday, monkeypatch):
+    """The verdict is account-wide: a sibling that rolls over later is briefly drift."""
+    from milodex.strategies import runner as runner_module
+
+    runner, broker, event_store = traded_yesterday
+    _seed_local_open_paper_order(
+        event_store, broker_order_id="theirs", session_id="sibling", strategy_name="other"
+    )
+    broker._scripted_status["theirs"] = OrderStatus.CANCELLED
+    runner.run_cycle()
+    assert not latest_readiness(event_store).ready
+
+    runner_module.sync_local_only_orders(
+        event_store=event_store, broker=broker, reason="sibling rollover", session_id="sibling"
+    )
+    runner.run_cycle()
+    assert latest_readiness(event_store).ready
+
+    counted = MagicMock(wraps=runner_module.run_reconciliation)
+    monkeypatch.setattr(runner_module, "run_reconciliation", counted)
+    runner.run_cycle()
+    counted.assert_not_called()
+
+
+def test_rollover_syncs_orders_of_a_crashed_session_of_the_same_strategy(traded_yesterday):
+    """A crash skips the shutdown sync, and no later session has that session's id."""
+    runner, broker, event_store = traded_yesterday
+    _seed_local_open_paper_order(
+        event_store, broker_order_id="crashed-1", session_id="dead", side="sell"
+    )
+    broker._scripted_status["crashed-1"] = OrderStatus.CANCELLED
+    runner.run_cycle()
+    assert latest_readiness(event_store).ready
+
+
+def test_rollover_leaves_old_orders_of_other_sessions_alone(traded_yesterday):
+    """The broker may have purged them, and a purged order is recorded as cancelled. The
+    runner's own order is synced at any age."""
+    runner, broker, event_store = traded_yesterday
+    _seed_local_open_paper_order(event_store, broker_order_id="old-1", session_id="dead")
+    broker._scripted_status["old-1"] = OrderStatus.CANCELLED
+    event_store._connect().execute(
+        "UPDATE trades SET recorded_at = ?",
+        ((datetime.now(tz=UTC) - timedelta(days=3)).isoformat(),),
+    ).connection.commit()
+    runner.run_cycle()
+    closed = {t.broker_order_id: t.status for t in event_store.list_trades()}
+    assert closed == {"mine-1": "filled", "old-1": "submitted"}
+
+
+def test_rollover_recheck_is_bounded_and_reports_drift_every_night(traded_yesterday, monkeypatch):
+    """Standing drift blocks every entry on the account, so it must not stay silent."""
+    from milodex.strategies import runner as runner_module
+
+    runner, broker, event_store = traded_yesterday
+    broker.positions = []
+    counted = MagicMock(wraps=runner_module.run_reconciliation)
+    monkeypatch.setattr(runner_module, "run_reconciliation", counted)
+    for night in (1, 2):
+        for _ in range(runner_module._ROLLOVER_RECONCILE_ATTEMPTS + 5):
+            runner.run_cycle()
+        assert counted.call_count == night * runner_module._ROLLOVER_RECONCILE_ATTEMPTS
+        alerts = event_store.list_operator_alerts(alert_type="reconciliation_drift")
+        assert len(alerts) == night
+        runner._now = lambda: _DAY_2 + timedelta(days=1)
+
+
+def test_rollover_reports_an_order_the_ledger_cannot_represent(traded_yesterday):
+    """Partly filled, then cancelled: the ledger drops shares the account still holds."""
+    runner, broker, event_store = traded_yesterday
+    broker._scripted_status["mine-1"] = OrderStatus.CANCELLED
+    whole = broker.get_order
+    broker.get_order = lambda oid: replace(whole(oid), filled_quantity=0.5)
+    for _ in range(3):
+        runner.run_cycle()
+    alerts = event_store.list_operator_alerts(alert_type="order_sync_needs_operator")
+    assert len(alerts) == 1
+    assert "0.5 of 1 shares filled" in alerts[0].summary
+
+
+@pytest.mark.parametrize("when", ["startup", "rollover"])
+def test_reconcile_with_an_unreachable_broker_is_retried(
+    traded_yesterday, tmp_path, strategy_config_dir, risk_defaults_file, monkeypatch, when
+):
+    """An incomplete reconcile vetoes every entry, so an outage must not outlast itself."""
+    runner, broker, event_store = traded_yesterday
+    if when == "startup":
+        runner.run_cycle()  # sync the fill, so only the outage can block the new process
+        service = runner._execution_service
+        runner = StrategyRunner(
+            strategy_id=runner._strategy_id,
+            config_dir=strategy_config_dir,
+            broker_client=broker,
+            data_provider=runner._data_provider,
+            execution_service=service,
+            event_store=event_store,
+        )
+        runner._now = lambda: _DAY_2
+
+    def _down():
+        raise BrokerConnectionError("down")
+
+    from milodex.strategies import runner as runner_module
+
+    with monkeypatch.context() as outage:
+        outage.setattr(broker, "get_positions", _down)
+        for _ in range(runner_module._ROLLOVER_RECONCILE_ATTEMPTS + 5):
+            runner.run_cycle()
+        assert latest_readiness(event_store).reason_code == "reconciliation_incomplete"
+    runner.run_cycle()
+    assert latest_readiness(event_store).ready

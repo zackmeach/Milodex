@@ -112,6 +112,18 @@ class SessionCalendar:
             raise CalendarCoverageError(f"{day} is outside calendar coverage {start}..{end}")
         return self._sessions.get(day)
 
+    def latest_completed(self, now: datetime) -> date:
+        """The day of the most recent session whose close is at or before ``now`` (aware).
+
+        Raises ``CalendarCoverageError`` when the search leaves coverage.
+        """
+        day = session_day(now)
+        while True:
+            session = self.session(day)
+            if session is not None and session.close <= now:
+                return day
+            day -= timedelta(days=1)
+
     def is_early_close(self, day: date) -> bool:
         """True when ``day`` closes before 16:00 ET; False on a closed day."""
         session = self.session(day)
@@ -211,7 +223,8 @@ class SessionPolicy:
     """Session rules for one strategy run (build with :meth:`for_tempo`).
 
     ``bar`` is the bar window (``timedelta(days=1)`` for 1D). ``calendar`` is set exactly
-    when ``same_session``: multi-session and daily runs (crypto included) never touch XNYS.
+    when ``same_session``: a multi-session run (crypto included) never touches XNYS, and the
+    daily runner asks ``SessionCalendar`` directly which session last completed.
     """
 
     same_session: bool

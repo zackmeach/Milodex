@@ -6,7 +6,7 @@ tripwire.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -666,3 +666,38 @@ def test_xnys_coverage_reaches_a_year_ahead():
 )
 def test_warmup_calendar_days_resolution(declared, parameters, expected):
     assert warmup_calendar_days(declared, parameters) == expected
+
+
+# --- latest_completed ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        (datetime(2026, 7, 7, 19, 59, tzinfo=UTC), date(2026, 7, 6)),  # a minute before the close
+        (datetime(2026, 7, 7, 20, 0, tzinfo=UTC), date(2026, 7, 7)),  # at the close
+        (datetime(2026, 7, 8, 1, 0, tzinfo=UTC), date(2026, 7, 7)),  # ET evening, next UTC day
+        (datetime(2026, 7, 6, 13, 0, tzinfo=UTC), date(2026, 7, 2)),  # over a holiday weekend
+        (datetime(2026, 11, 27, 18, 0, tzinfo=UTC), date(2026, 11, 27)),  # half day, 13:00 ET
+        (datetime(2026, 11, 27, 17, 59, tzinfo=UTC), date(2026, 11, 25)),
+        (datetime(2026, 12, 1, 20, 30, tzinfo=UTC), date(2026, 11, 30)),  # EST: closes 21:00Z
+    ],
+)
+def test_latest_completed_session(now, expected):
+    assert SessionCalendar.xnys().latest_completed(now) == expected
+
+
+def test_latest_completed_raises_outside_coverage():
+    calendar = SessionCalendar.xnys()
+    start, end = calendar.coverage
+    noon = time(17, 0)
+    with pytest.raises(CalendarCoverageError):
+        calendar.latest_completed(datetime.combine(end + timedelta(days=1), noon, tzinfo=UTC))
+    # The first covered day before its close: the answer lies before the table.
+    with pytest.raises(CalendarCoverageError):
+        calendar.latest_completed(datetime.combine(start, time(5, 0), tzinfo=UTC))
+
+
+def test_latest_completed_rejects_a_naive_now():
+    with pytest.raises(ValueError, match="timezone-aware"):
+        SessionCalendar.xnys().latest_completed(datetime(2026, 7, 7, 20, 0))
