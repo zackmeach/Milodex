@@ -943,7 +943,9 @@ Item {
 
                 Text {
                     width: parent.width * 0.78
-                    text: "Promotion to paper requires walk-forward gate-pass on every window. "
+                    text: "Promotion to paper is judged on a walk-forward run's combined out-of-sample Sharpe, "
+                        + "drawdown and trade count, not window by window. The lifecycle-proof regime "
+                        + "strategy is judged on its lifecycle criteria instead. "
                         + "Promotion beyond paper requires explicit human review per ADR 0004. "
                         + "Capital-bearing stages remain locked. Kill switch is a global affordance on the Anchor view."
                     color: Theme.color.text.muted
