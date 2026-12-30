@@ -43,7 +43,7 @@ The paper runner enforces the lifecycle the strategy was promoted under. This is
      No tool converts a misclassified attempt; automating it is audit C5. Restarting does not clear the freeze, because it is read from the event store on every cycle.
 6. **Fail closed without a trustworthy deadline.** Today may fall outside the table's coverage, or the table may say today is closed while the broker reports the market open. In either case nothing evaluates, a flatten is attempted for every open lot (basis `calendar_fail_closed`), and one `session_calendar_fail_closed` alert is written per ET day.
 
-Daily and `multi_session` runners are unchanged. They never read `next_close` and never load the calendar.
+Daily and `multi_session` runners are unchanged. They never read `next_close`, and `multi_session` runners never load the calendar. (Since 2026-12-28 a daily runner reads it to know which sessions have completed; see the ADR 0057 addendum.)
 
 ## Vetoes that can block a flatten
 
@@ -78,7 +78,7 @@ Order value, single-position and total-exposure caps already exempt a covered re
 - **Unknown-delivery BUY.** An entry whose delivery is unknown never shows in the ledger as a lot, so a BUY that landed is not flattened (audit C5).
 - **Optimistic ledger.**
   - An accepted flatten that later cancels or expires at the broker has already closed the ledger lot.
-  - The lot reopens only when `sync_local_only_orders` appends the corrective row (RISK_POLICY known limitation #5). That happens at a controlled or interrupted runner shutdown, or on an operator `reconcile sync-orders`. Until then the runner does not retry that lot.
+  - The lot reopens only when `sync_local_only_orders` appends the corrective row (RISK_POLICY known limitation #5). That happens at a controlled or interrupted runner shutdown, at New York day rollover (since 2026-12-28), or on an operator `reconcile sync-orders`. Until then the runner does not retry that lot.
   - If the flatten had partially filled before it cancelled, that reversal reopens the whole lot, and a re-flatten can oversell by the filled part.
 - **Clocks.**
   - The deadline and the evaluation window run on the host clock (`now`); the broker clock only answers whether the market is open.

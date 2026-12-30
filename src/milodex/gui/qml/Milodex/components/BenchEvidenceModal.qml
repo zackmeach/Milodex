@@ -139,6 +139,10 @@ Item {
             value: root._or(root._pktEvidence.runId || root.rowData.evidenceRunId)
         }
         EvidenceField {
+            label: "Gate tier"
+            value: root._or(root._pktGate.tier)
+        }
+        EvidenceField {
             label: "Gate failures"
             value: root._fmtList(root._pktGate.failures || root.rowData.gateFailures)
             multiLine: true
@@ -210,13 +214,14 @@ Item {
             multiLine: true
         }
 
-        // ---- AVAILABLE BENCH ACTIONS (informational only in v1) ----
+        // ---- AVAILABLE BENCH ACTIONS (a list only; they run from the row's menu) ----
         EvidenceSection { label: "AVAILABLE BENCH ACTIONS" }
 
         Text {
             width: parent ? parent.width : 0
             text:  "These are the menu items the Bench currently offers for this row. "
-                 + "In v1 only Open Evidence has wired behavior; the rest are informational placeholders."
+                 + "Open Evidence only shows this panel; every other item opens a confirmation where you submit it. "
+                 + "Start Trading and Stop Trading can be submitted at paper only."
             color: Theme.color.text.muted
             font.family:    Theme.typography.deck.family
             font.pixelSize: Theme.typography.deck.size

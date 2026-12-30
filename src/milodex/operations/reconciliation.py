@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from milodex.broker import BrokerError
+from milodex.broker import BrokerError, OrderNotFoundError
 from milodex.broker.models import AccountInfo, Order, OrderStatus, Position
 from milodex.core.event_store import (
     EventStore,
@@ -23,6 +24,8 @@ from milodex.core.event_store import (
 from milodex.core.trade_status import POSITION_AFFECTING_STATUSES
 from milodex.risk.attribution import strategy_positions
 from milodex.risk.models import ReconciliationReadiness
+
+logger = logging.getLogger(__name__)
 
 ET_TZ = ZoneInfo("America/New_York")
 CHECKED_DIMENSIONS_VERSION = "R-OPS-004.v1.3"
@@ -37,9 +40,9 @@ CHECKED_DIMENSIONS: tuple[str, ...] = (
     # order kind) *is* the filled-/canceled-since-last-sync detection; it feeds
     # ``incident_reason_codes`` and arms the readiness veto. The corrective
     # close is the audited ``sync_local_only_orders`` path, now run at runner
-    # session-close (best-effort) as well as on demand via ``milodex reconcile
-    # sync-orders``. This is NOT a live in-session fill feed — it converges at
-    # session close and on operator demand.
+    # session-close and NY-day rollover (best-effort) as well as on demand via
+    # ``milodex reconcile sync-orders``. This is NOT a live in-session fill feed —
+    # it converges at those points only.
     "filled_since_last_sync",
     "canceled_since_last_sync",
 )
@@ -403,6 +406,7 @@ def sync_local_only_orders(
     approved_by: str = "operator",
     broker_order_id: str | None = None,
     session_id: str | None = None,
+    strategy_name: str | None = None,
     as_of: datetime | None = None,
     now: datetime | None = None,
 ) -> SyncOrdersResult:
@@ -414,7 +418,7 @@ def sync_local_only_orders(
     it. Implements the R-OPS-004 ``canceled``/``filled``-since-last-sync
     dimensions (enforced as of v1.3) as an explicit, audited action.
 
-    Scoping (both optional, and independent):
+    Scoping (all optional):
     - ``broker_order_id`` restricts to a single order and RAISES if that id is
       not currently a local-only order (the operator single-order CLI path).
     - ``session_id`` restricts to orders whose original 'submitted' row carries
@@ -423,6 +427,16 @@ def sync_local_only_orders(
       quiet session simply has nothing to sync. This is how the runner scopes a
       session-close sync to its OWN orders, so a concurrent sibling runner's
       orders are never touched.
+    - ``strategy_name`` adds the orders other sessions submitted for that strategy, while
+      they are recent enough to count as an incident. The day-rollover sync uses it: a
+      session that crashed never synced its orders, and the per-strategy lock means no
+      other live runner owns them. Correcting older ones stays an operator action: the
+      broker may have purged them, and a purged order is recorded as cancelled.
+
+    An order is closed only on the broker's word: a terminal status, or a definite "no such
+    order". When the lookup fails for any other reason the order stays open here and is
+    reported as skipped (``lookup_failed``) — a wrong terminal row is permanent, because a
+    closed order is never looked up again.
 
     This NEVER goes through the risk evaluator — it records observed broker
     truth, it does not submit a new trade (``append_trade`` sits below
@@ -459,16 +473,20 @@ def sync_local_only_orders(
             if trade.status == "submitted" and trade.broker_order_id:
                 submitted_by_order_id[trade.broker_order_id] = trade
 
-    if session_filter is not None:
+    if session_filter is not None or strategy_name is not None:
         # Scope to the orders whose 'submitted' row carries this session id (the
-        # runner's OWN orders). An order with no matching 'submitted' row cannot
-        # be proven to belong to the session, so it is excluded. Empty result is
-        # a normal quiet-session outcome — no raise (contrast the single-id path).
+        # runner's OWN orders) or, if recent, this strategy. An order with no matching
+        # 'submitted' row cannot be proven to belong to it, so it is excluded. Empty
+        # result is a normal quiet-session outcome — no raise (contrast the single-id
+        # path).
         candidates = [
             r
             for r in candidates
             if (sub := submitted_by_order_id.get(r.broker_order_id)) is not None
-            and sub.session_id == session_filter
+            and (
+                (session_filter is not None and sub.session_id == session_filter)
+                or (strategy_name is not None and sub.strategy_name == strategy_name and r.incident)
+            )
         ]
 
     def _net_adjustment(symbol: str) -> float:
@@ -488,12 +506,16 @@ def sync_local_only_orders(
             order = broker.get_order(oid)
             broker_status = order.status.value
             recorded = _BROKER_TERMINAL_TO_LOCAL.get(order.status)
-        except BrokerError:
+        except OrderNotFoundError:
             # Broker has no record of the order (purged) => not open. Best-effort
             # 'cancelled'; if it had actually filled, the post-sync reconcile
             # re-flags it as a position_broker_only mismatch (the backstop).
             broker_status = "not_found"
             recorded = "cancelled"
+        except BrokerError as exc:
+            logger.warning("Order %s left open: status lookup failed: %s", oid, exc)
+            skipped.append(SyncedOrder(oid, symbol, "lookup_failed", "unknown", False))
+            continue
 
         if recorded is None:  # PENDING / PARTIALLY_FILLED: still live at broker
             skipped.append(SyncedOrder(oid, symbol, "skipped", broker_status, False))
@@ -509,6 +531,14 @@ def sync_local_only_orders(
             )
             skipped.append(SyncedOrder(oid, symbol, "blocked_adjustment", broker_status, True))
             continue
+
+        if not position_affecting and broker_status != "not_found" and order.filled_quantity:
+            # RISK_POLICY known limitation #5: the ledger has no partial fills.
+            adjustment_warnings.append(
+                f"{symbol} order {oid}: {order.filled_quantity:g} of {order.quantity:g} shares "
+                f"filled before it was {recorded}, but the ledger records no fill. Compare the "
+                f"{symbol} position with the broker and correct it by hand."
+            )
 
         synced.append(SyncedOrder(oid, symbol, recorded, broker_status, position_affecting))
         to_append.append((row, recorded, broker_status))

@@ -11,6 +11,7 @@ from milodex.broker.exceptions import (
     BrokerConnectionError,
     BrokerError,
     InsufficientFundsError,
+    OrderNotFoundError,
     OrderRejectedError,
 )
 from milodex.broker.models import (
@@ -31,6 +32,7 @@ __all__ = [
     "BrokerError",
     "InsufficientFundsError",
     "Order",
+    "OrderNotFoundError",
     "OrderRejectedError",
     "OrderSide",
     "OrderStatus",

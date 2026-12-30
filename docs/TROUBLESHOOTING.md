@@ -234,14 +234,14 @@ Get-ChildItem logs\milodex-*.log | Sort LastWriteTime | Select -Last 1 | Get-Con
   see this class. (See the CLAUDE.md daily-cache gotcha.)
 - As of PR #352, this no longer idles silently even without checking per-year bar counts: the daily
   runner's stale-bar idle decline now also emits a durable `stale_market_data_idle` operator alert
-  (deduplicated once per staleness episode), surfaced through the generic `operator_alerts` channel by
+  (once per missing session), surfaced through the generic `operator_alerts` channel by
   both `milodex strategy status` and the GUI attention rail.
 
 ### Diagnostic
 
 ```powershell
 # A healthy year ~= 250 daily bars. A near-zero interior year = the gap.
-.venv\Scripts\python.exe -c "import pandas as pd; df=pd.read_parquet(r'market_cache\v3\1Day\SPY.parquet'); print(df.index.year.value_counts().sort_index())"
+.venv\Scripts\python.exe -c "import pandas as pd; df=pd.read_parquet(r'market_cache\v3\1Day\SPY.parquet'); print(df.timestamp.dt.year.value_counts().sort_index())"
 .venv\Scripts\python.exe -m milodex.cli.main report   # confirm the stale verdict
 ```
 
@@ -257,3 +257,25 @@ floor and is additive/idempotent):
 
 For intraday symbols, check per-session completeness with
 `milodex data readiness --universe-ref <ref> --start <d> --end <d>` and warm the cache before launch.
+
+### Days cached mid-session before 2026-12-28
+
+Until 2026-12-28 `get_bars` kept whatever it had cached for a day as soon as the UTC date moved on. A
+daily bar fetched at the open kept its opening price as its close, and a 5-minute day ended where the
+runner stopped. The date was present, so no gap check found it. New reads now refetch the last cached
+day, but **days already buried under later ones are not repaired automatically**. Refetch the whole
+cached range, once per universe and timeframe, with no runner running. Start at the first cached day,
+not at the first live one: `--force` re-adjusts only the bars it refetches, so a later start leaves all
+dividends paid since then as one false price drop on that day, and runner reads never repair it.
+
+```powershell
+.venv\Scripts\python.exe -m milodex.cli.main data fetch-universe `
+  --universe-ref <ref> --start <first-cached-day> --end <today> --force
+.venv\Scripts\python.exe -m milodex.cli.main data fetch-universe `
+  --universe-ref <ref> --start <first-cached-day> --end <today> --timeframe 5m --force
+```
+
+The same command repairs the one case the fix leaves open: a day cached mid-session that nothing read
+again until a later ex-date had passed.
+
+A backtest that covered such days used the partial bars. Rerun it before relying on its result.

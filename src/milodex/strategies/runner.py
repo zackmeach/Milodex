@@ -29,7 +29,12 @@ from milodex.core.event_store import (
 )
 from milodex.data import DataConnectivityError, DataProvider, sessions
 from milodex.data.models import Bar, BarSet
-from milodex.data.sessions import CalendarCoverageError, SessionPolicy, session_day
+from milodex.data.sessions import (
+    CalendarCoverageError,
+    SessionCalendar,
+    SessionPolicy,
+    session_day,
+)
 from milodex.data.timeframes import bar_size_minutes_from_timeframe, timeframe_from_bar_size
 from milodex.execution.config import load_strategy_execution_config
 from milodex.execution.models import ExecutionResult, ExecutionStatus, TradeIntent
@@ -43,7 +48,7 @@ from milodex.operations.reconciliation import (
 from milodex.risk.attribution import strategy_open_lots, strategy_positions
 from milodex.runner.drain_policy import tradable_drop_decision
 from milodex.strategies.base import DecisionReasoning
-from milodex.strategies.loader import StrategyLoader, compute_config_hash
+from milodex.strategies.loader import StrategyLoader, compute_config_hash_or_none
 from milodex.strategies.paper_runner_control import consume_controlled_stop_request
 
 logger = logging.getLogger(__name__)
@@ -63,6 +68,9 @@ _POLL_INTERVAL_BY_BAR_SIZE: dict[str, float] = {
 # attempt (ADR 0059 delivery freeze); widening the window only ever freezes more. Compare
 # monotonic attempt ids against the opening BUY instead if a larger step is ever seen.
 _FREEZE_SKEW_MARGIN = timedelta(minutes=5)
+
+# Cycles a dirty day-rollover reconcile is re-checked before its verdict stands.
+_ROLLOVER_RECONCILE_ATTEMPTS = 10
 
 # Consecutive-connectivity-outage budget for the poll loop (R-OPS-005
 # "retry per a conservative policy"). A connectivity-classified error raised
@@ -157,7 +165,7 @@ class StrategyRunner:
             self._loaded.config.tempo, poll_interval_seconds
         )
         # Session rules for this run (#396, ADR 0059). Only a same_session policy carries
-        # the exchange calendar; daily and multi_session runs never touch it.
+        # the exchange calendar. Daily runs only ask it which sessions have completed.
         self._session_policy = SessionPolicy.for_tempo(self._loaded.config.tempo)
         # Snapshot the strategy's risk envelope at startup. Every TradeIntent
         # this runner emits carries these bound values; the risk evaluator
@@ -191,6 +199,7 @@ class StrategyRunner:
         # symbols). Cost: bounded extra post-close quiet polling.
         self._intraday_session_drained = False
         self._intraday_quiet_closed_cycles = 0
+        self._pending_lockin_bar_at: datetime | None = None
         self._pending_lockin_signature: tuple[float, float, float, float, int] | None = None
         self._pending_lockin_seen_at: datetime | None = None
         self._lockin_started_at: datetime | None = None
@@ -215,13 +224,18 @@ class StrategyRunner:
         # (nothing ever submits without a confirmed fresh price).
         self._drain_exit_no_fresh_price_first_attempt: dict[int, datetime] = {}
         # Stale-daily-bar idle alert dedup (in-memory, this session only): the
-        # session date of the stale bar for which a `stale_market_data_idle`
-        # alert has already been emitted. The daily stale-decline branch fires
-        # on every ~60s poll while the bar cache is stale, so the alert is
-        # emitted ONCE per staleness episode (keyed by the stale bar's date) and
-        # reset to None the moment a current-session bar is observed — a fresh
-        # episode (even on the same date after a recovery) then re-alerts.
-        self._stale_bar_alerted_for: date | None = None
+        # (stale bar's session date, session it should have been) for which a
+        # `stale_market_data_idle` alert has already been emitted. The daily
+        # stale-decline branch fires on every ~60s poll while the bar cache is
+        # stale, so the alert is emitted ONCE per missing session and reset to
+        # None the moment a current-session bar is observed — a fresh episode
+        # (even on the same date after a recovery) then re-alerts.
+        self._stale_bar_alerted_for: tuple[date, date] | None = None
+        # Same idea for `daily_session_missed`: the last session reported as missed.
+        self._missed_session_alerted_for: date | None = None
+        # Hash of the edited config file already reported by `runner_config_changed`.
+        self._config_change_alerted_for: str | None = None
+        self._sync_problems_alerted: set[str] = set()
         # same_session flatten state (in-memory, this process only; ADR 0059): one
         # session_end_flatten_blocked and one session_end_flatten_delivery_unknown alert per
         # (symbol, lot opened_at, ET session day); one session_calendar_fail_closed alert per
@@ -240,6 +254,7 @@ class StrategyRunner:
         # emit the degraded-connectivity operator alert once per episode.
         self._connectivity_outage_started: float | None = None
         self._startup_reconciled = False
+        self._rollover_reconcile_attempts = 0
         # NY trading day string (ISO date, ET) of the most recent reconciliation
         # run this session completed. Set by _ensure_startup_reconciliation on
         # first run; reset by _maybe_rollover_reconciliation on day rollover.
@@ -464,11 +479,12 @@ class StrategyRunner:
         stability window is needed.
 
         Market-hours gate (Spec B): if the market is closed AND the lockin
-        watermark has advanced (i.e. today's close bar is confirmed final),
-        skip the API fetch entirely.  Weekends, holidays, and post-close idle
-        polling all benefit — no Alpaca call is made until the next session
-        opens.  The gate checks ``is_market_open()`` FIRST, before any network
-        I/O, so closed-market cycles are cheap regardless of fetch cost.
+        watermark covers the latest completed session, skip the bar fetch
+        entirely.  Weekends, holidays, and post-close idle polling all benefit —
+        no bars are requested until another session has closed.  The gate compares
+        against the exchange calendar rather than testing that a watermark
+        exists: a runner left up for days carries yesterday's watermark into
+        today's close and must evaluate again.
         Intraday arms its own variant: once a closed-market cycle confirms
         the session's last completed bar is processed
         (``_intraday_session_drained``), later closed-market cycles skip the
@@ -488,6 +504,9 @@ class StrategyRunner:
         session_now = self._now() if self._session_policy.same_session else None
         if session_now is not None and not self._same_session_gate(market_open, session_now):
             return []
+        if is_daily_bar:
+            self._alert_if_session_missed()
+            self._alert_if_config_changed()
         if is_daily_bar and market_open:
             # Phase-3 (queue-at-open, ADR 0057): the post-close lock-in enqueued
             # today's intent; at the next open re-evaluate it against a fresh
@@ -496,9 +515,9 @@ class StrategyRunner:
             # authoritative post-close evaluation still owns the watermark (I-3).
             self._drain_queued_intents()
             return []
-        if is_daily_bar and not market_open and self._last_processed_bar_at is not None:
-            # Market is closed and today's close has been confirmed via the
-            # lockin stability window.  Nothing new to process until open.
+        if is_daily_bar and not market_open and self._latest_session_processed():
+            # The latest completed session's close has been confirmed via the
+            # lockin stability window.  Nothing new until another session closes.
             return []
         if not is_daily_bar:
             if market_open:
@@ -525,6 +544,26 @@ class StrategyRunner:
             # newest visible bar is the prior session's last one, which was never evaluated
             # live (it completes after the deadline). A fresh 09:31 start must not take it.
             return []
+        if is_daily_bar and not market_open and not self._is_current_session_bar(latest_bar):
+            # Pre-open / weekend launch: the latest available daily bar is a
+            # PRIOR session's close (date < today). Locking it in would poison
+            # the watermark and suppress today's real post-close evaluation.
+            # Decline until a bar for the current session is available.
+            # Checked before already_seen: for a runner left up overnight, a feed
+            # with no bar for today still ends on yesterday's processed bar, and
+            # that outage must be reported too, not skipped as "nothing new".
+            #
+            # Observability only (M4 PR-1): the decline itself is unchanged. An
+            # operator seeing "runner alive, 0 explanations after close" gets no
+            # signal about WHY without this — the branch is otherwise silent and
+            # fires every ~60s poll while the cache is stale.
+            self._report_declined_bar(latest_bar)
+            return []
+        # A current-session daily bar was observed -> a prior staleness episode
+        # (if any) has resolved. Reset the dedup guard so a fresh episode re-alerts.
+        if is_daily_bar:
+            self._stale_bar_alerted_for = None
+
         already_seen = (
             self._last_processed_bar_at is not None
             and latest_bar.timestamp <= self._last_processed_bar_at
@@ -547,24 +586,6 @@ class StrategyRunner:
                 ):
                     self._intraday_session_drained = True
             return []
-
-        if is_daily_bar and not market_open and not self._is_current_session_bar(latest_bar):
-            # Pre-open / weekend launch: the latest available daily bar is a
-            # PRIOR session's close (date < today). Locking it in would poison
-            # the watermark and suppress today's real post-close evaluation.
-            # Decline until a bar for the current session is available.
-            #
-            # Observability only (M4 PR-1): the decline itself is unchanged. An
-            # operator seeing "runner alive, 0 explanations after close" gets no
-            # signal about WHY without this — the branch is otherwise silent and
-            # fires every ~60s poll while the cache is stale. Emit a warning +
-            # durable operator alert ONCE per staleness episode.
-            self._emit_stale_bar_idle_alert(latest_bar)
-            return []
-        # A current-session daily bar was observed -> a prior staleness episode
-        # (if any) has resolved. Reset the dedup guard so a fresh episode re-alerts.
-        if is_daily_bar:
-            self._stale_bar_alerted_for = None
 
         account = self._broker.get_account()
         context = replace(
@@ -764,21 +785,7 @@ class StrategyRunner:
         # correctness gain. Wrapped best-effort: any broker/store failure logs a
         # warning and never blocks or delays the strategy_runs close.
         if exit_reason in ("controlled_stop", "interrupted"):
-            try:
-                sync_local_only_orders(
-                    event_store=self._event_store,
-                    broker=self._broker,
-                    reason="session-close sync (R-OPS-004 v1.3)",
-                    approved_by="strategy_runner",
-                    session_id=self._session_id,
-                )
-            except Exception:  # noqa: BLE001 — session-close sync is best-effort
-                logger.warning(
-                    "Session-close order-status sync failed for session %s; "
-                    "strategy_runs will still close.",
-                    self._session_id,
-                    exc_info=True,
-                )
+            self._sync_own_orders("session-close")
 
         self._event_store.update_strategy_run_end(
             session_id=self._session_id,
@@ -787,13 +794,45 @@ class StrategyRunner:
         )
         self._closed = True
 
+    def _sync_own_orders(self, when: str, *, strategy_name: str | None = None) -> None:
+        """Record the broker's final status for this session's still-open orders.
+
+        ``strategy_name`` adds recent orders of that strategy's earlier sessions.
+        Best-effort: a failure is logged and the orders stay open locally, which the next
+        reconciliation reports.
+        """
+        try:
+            result = sync_local_only_orders(
+                event_store=self._event_store,
+                broker=self._broker,
+                reason=f"{when} sync (R-OPS-004 v1.3)",
+                approved_by="strategy_runner",
+                session_id=self._session_id,
+                strategy_name=strategy_name,
+            )
+        except Exception:  # noqa: BLE001 — must never block a shutdown or a reconcile
+            logger.warning(
+                "%s order-status sync failed for session %s; its orders stay open locally.",
+                when.capitalize(),
+                self._session_id,
+                exc_info=True,
+            )
+            return
+        for problem in result.adjustment_warnings:
+            if problem not in self._sync_problems_alerted:
+                self._sync_problems_alerted.add(problem)
+                self._warn_operator("order_sync_needs_operator", problem, {"when": when})
+
     def _ensure_startup_reconciliation(self) -> None:
         if self._startup_reconciled:
             return
-        run_reconciliation(
+        result = run_reconciliation(
             event_store=self._event_store,
             broker=self._broker,
         )
+        if not result.broker.connected:
+            # Recorded as incomplete, which vetoes every entry. Ask again next cycle.
+            return
         self._startup_reconciled = True
         self._last_reconcile_ny_day = local_trading_day(self._now())
 
@@ -809,6 +848,17 @@ class StrategyRunner:
         same failure posture as startup (no try/except: a raised exception
         propagates to run_cycle and then to the caller, matching the behaviour
         that a startup-reconcile failure would produce).
+
+        This strategy's own orders are synced first: yesterday's fills are still
+        ``submitted`` here, and without the sync they read as drift and veto every entry on
+        the account until someone reconciles by hand. Unlike the shutdown sync this covers
+        recent orders of earlier sessions too, because one that crashed never synced them.
+
+        The verdict is account-wide and the latest row wins, so sibling runners roll over
+        one after another and an early one sees orders whose own runner has not synced them
+        yet. A dirty verdict is therefore checked again each cycle, up to
+        ``_ROLLOVER_RECONCILE_ATTEMPTS`` times, before it stands for the day. An unreachable
+        broker does not count as an attempt.
 
         Placement: called AFTER ``_ensure_startup_reconciliation`` (so
         ``_last_reconcile_ny_day`` is always set first) and BEFORE every
@@ -829,11 +879,26 @@ class StrategyRunner:
             self._last_reconcile_ny_day,
             current_ny_day,
         )
-        run_reconciliation(
+        self._sync_own_orders("day-rollover", strategy_name=self._strategy_id)
+        result = run_reconciliation(
             event_store=self._event_store,
             broker=self._broker,
         )
+        if not result.broker.connected:
+            return
+        self._rollover_reconcile_attempts += 1
+        if not result.reconciliation_clean:
+            if self._rollover_reconcile_attempts < _ROLLOVER_RECONCILE_ATTEMPTS:
+                return
+            self._warn_operator(
+                "reconciliation_drift",
+                f"Broker and local records still differ after {_ROLLOVER_RECONCILE_ATTEMPTS} "
+                f"checks on {current_ny_day}. Every entry on the account is blocked. Run "
+                "`milodex reconcile` to see the difference.",
+                {"reason_codes": result.incident_reason_codes, "run_id": result.run_id},
+            )
         self._last_reconcile_ny_day = current_ny_day
+        self._rollover_reconcile_attempts = 0
 
     def _sweep_expired_queued_intents(self) -> None:
         """Flip expired ``queued`` rows to ``expired`` at the manual run-loop /
@@ -924,6 +989,21 @@ class StrategyRunner:
         now_session_date = self._now().astimezone(ET_TZ).date()
         return latest_bar.timestamp.date() >= now_session_date
 
+    def _latest_session_processed(self) -> bool:
+        """True iff the lock-in watermark covers the latest completed exchange session.
+
+        False when nothing is processed yet, and when the committed calendar cannot answer
+        (outside coverage): an extra fetch is harmless, a skipped session is not.
+        """
+        if self._last_processed_bar_at is None:
+            return False
+        try:
+            latest = SessionCalendar.xnys().latest_completed(self._now())
+        except CalendarCoverageError:
+            return False
+        # A daily bar's UTC date is its session date (see _is_current_session_bar).
+        return self._last_processed_bar_at.date() >= latest
+
     def _lockin_confirmed(self, latest_bar) -> bool:
         """Return whether the post-close lock-in stability gate is satisfied.
 
@@ -931,7 +1011,9 @@ class StrategyRunner:
         ``_close_lockin_min_interval_seconds`` confirm the bar has settled.
         After ``_close_lockin_max_wait_seconds`` without confirmation the gate
         opens anyway (CI-1 fail-mode (a)) — the per-cycle explanations preserve
-        forensic visibility into the unstable window.
+        forensic visibility into the unstable window. Both timers belong to ONE
+        bar: a wait left pending by an earlier session starts over on a new bar,
+        or its old start time would waive the check.
 
         IMPORTANT (Fix #1): this confirms ONLY; it MUST NOT write
         ``self._last_processed_bar_at``. The caller advances the watermark
@@ -942,6 +1024,9 @@ class StrategyRunner:
         job); a later cycle re-arms it from scratch.
         """
         now = self._now()
+        if self._pending_lockin_bar_at != latest_bar.timestamp:
+            self._reset_lockin()
+            self._pending_lockin_bar_at = latest_bar.timestamp
         signature = (
             latest_bar.open,
             latest_bar.high,
@@ -973,6 +1058,7 @@ class StrategyRunner:
         return False
 
     def _reset_lockin(self) -> None:
+        self._pending_lockin_bar_at = None
         self._pending_lockin_signature = None
         self._pending_lockin_seen_at = None
         self._lockin_started_at = None
@@ -1323,10 +1409,25 @@ class StrategyRunner:
         return getattr(intent, "notional_pct", None)
 
     def _risk_config_hash(self) -> str:
-        # Persist the hash over the SAME path the drain re-verifies against
-        # (compute_config_hash_or_none in get_active_queued_intents); a mismatch
-        # would silently drop the intent at the open.
-        return compute_config_hash(self._loaded.config.path)
+        """Hash of the config file as it is now, the side the drain re-verifies against."""
+        return (
+            compute_config_hash_or_none(self._loaded.config.path)
+            or self._loaded.context.config_hash
+        )
+
+    def _queued_config_hash(self, intent: TradeIntent) -> str:
+        """The config hash the drain compares with the file at the open (I-7).
+
+        An entry carries the hash of the config this process loaded and decided with, so one
+        decided on old parameters is dropped if the file was edited while the runner was up,
+        not sent under the new config's name. An exit carries the file's own hash, so that a
+        frozen edit does not strand the position until someone relaunches the runner. The
+        drain re-evaluates it, and the risk layer still vetoes it (``manifest_drift``) while
+        the edit is not frozen.
+        """
+        if self._intent_class(intent) == "entry":
+            return self._loaded.context.config_hash
+        return self._risk_config_hash()
 
     def _serialize_locked_in_bar(self, bar) -> dict[str, Any]:
         return {
@@ -1358,7 +1459,7 @@ class StrategyRunner:
             idempotency_key=idempotency_key,
             strategy_id=self._strategy_id,
             strategy_config_path=str(self._loaded.config.path),
-            config_hash=self._risk_config_hash(),
+            config_hash=self._queued_config_hash(runner_intent),
             session_id=self._session_id,
             trading_session=trading_session,
             locked_in_bar_timestamp=latest_bar.timestamp.isoformat(),
@@ -1563,16 +1664,105 @@ class StrategyRunner:
             )
         )
 
-    def _emit_stale_bar_idle_alert(self, latest_bar) -> None:
+    def _report_declined_bar(self, latest_bar) -> None:
+        """Alert if a declined prior-session daily bar means the feed is behind.
+
+        A pre-open or weekend launch also declines: there the bar is the latest completed
+        session's, so nothing is stale.
+        """
+        try:
+            expected = SessionCalendar.xnys().latest_completed(self._now())
+        except CalendarCoverageError:
+            expected = self._now().astimezone(ET_TZ).date()
+        if latest_bar.timestamp.date() < expected:
+            self._emit_stale_bar_idle_alert(latest_bar, expected)
+
+    def _alert_if_session_missed(self) -> None:
+        """Record once that a daily session's day ended without it being evaluated.
+
+        A session is evaluated between its close and midnight ET, never later. Looks at the
+        last session that ended before today, and only if this runner was up at its close.
+        Runs on every daily cycle, because a machine that slept through the evening may wake
+        with the market already open.
+        """
+        calendar = SessionCalendar.xnys()
+        today_start = datetime.combine(session_day(self._now()), datetime.min.time(), ET_TZ)
+        try:
+            missed = calendar.latest_completed(today_start)
+            session = calendar.session(missed)
+        except CalendarCoverageError:
+            return
+        done = self._last_processed_bar_at
+        if (
+            self._missed_session_alerted_for == missed
+            or self._started_at >= session.close
+            or (done is not None and done.date() >= missed)
+        ):
+            return
+        self._missed_session_alerted_for = missed
+        self._warn_operator(
+            "daily_session_missed",
+            f"Daily strategy {self._strategy_id} did not evaluate session {missed.isoformat()} "
+            "before midnight ET (machine asleep, or no bar from the feed). Entries and exits due "
+            "that evening were not decided; the next evaluation is after the next close.",
+            {
+                "missed_session_date": missed.isoformat(),
+                "last_evaluated_session_date": None if done is None else done.date().isoformat(),
+            },
+        )
+
+    def _alert_if_config_changed(self) -> None:
+        """Record once per edit what a changed config file does to this daily runner.
+
+        The drain drops an entry whose config file changed (I-7) without a word, and the risk
+        layer vetoes the exits too until the edit is frozen. A file that cannot be read right
+        now is not an edit.
+        """
+        path = self._loaded.config.path
+        loaded = self._loaded.context.config_hash
+        current = compute_config_hash_or_none(path)
+        if current == loaded:
+            self._config_change_alerted_for = None  # undone: the same edit later is a new one
+        if current in (None, loaded, self._config_change_alerted_for):
+            return
+        self._config_change_alerted_for = current
+        self._warn_operator(
+            "runner_config_changed",
+            f"Config of {self._strategy_id} changed after this runner started. Until you freeze "
+            f"it (`milodex promotion freeze {self._strategy_id}`) or undo the edit, the risk layer "
+            "blocks every order, exits included. The runner keeps the old parameters and drops "
+            "its queued entries at the open until you also relaunch it.",
+            {"config_path": str(path), "loaded_config_hash": loaded},
+        )
+
+    def _warn_operator(self, alert_type: str, summary: str, context: dict[str, Any]) -> None:
+        """Log and durably record a warning. Fail-soft: it must never break the poll loop."""
+        logger.warning(summary)
+        try:
+            self._event_store.append_operator_alert(
+                OperatorAlertEvent(
+                    alert_type=alert_type,
+                    severity="warning",
+                    summary=summary,
+                    strategy_id=self._strategy_id,
+                    session_id=self._session_id,
+                    symbol=self._evaluation_symbol(),
+                    context_json=context,
+                    recorded_at=self._now(),
+                )
+            )
+        except Exception:  # noqa: BLE001 — observability only
+            logger.exception("Failed to persist %s alert (non-fatal).", alert_type)
+
+    def _emit_stale_bar_idle_alert(self, latest_bar, expected_date: date) -> None:
         """Warn + durably record that a daily strategy is idling on a stale bar.
 
-        Fires from the daily stale-decline branch: the latest available daily
-        bar is a PRIOR session's close, so the runner correctly declines to
-        evaluate (locking a stale bar would poison the watermark). Without this,
-        the operator sees only "runner alive, 0 explanations after close" and
+        Fires from the daily stale-decline branch when the latest available daily
+        bar is older than ``expected_date``, the latest completed session. Without
+        this, the operator sees only "runner alive, 0 explanations after close" and
         must reverse-engineer the stale-cache cause (a documented diagnosis
-        burden). Deduplicated to ONCE per staleness episode (keyed by the stale
-        bar's session date) so the ~60s poll loop does not write a row per cycle.
+        burden). Deduplicated to ONCE per missing session so the ~60s poll loop
+        does not write a row per cycle.
 
         Observability only: it does NOT change the decline, submit, retry, or
         mutate any state beyond the in-memory dedup guard. The alert write is
@@ -1580,17 +1770,16 @@ class StrategyRunner:
         the poll loop.
         """
         stale_date = latest_bar.timestamp.date()
-        if self._stale_bar_alerted_for == stale_date:
+        if self._stale_bar_alerted_for == (stale_date, expected_date):
             return
-        self._stale_bar_alerted_for = stale_date
-        expected_date = self._now().astimezone(ET_TZ).date()
+        self._stale_bar_alerted_for = (stale_date, expected_date)
         try:
             symbol = self._evaluation_symbol()
         except ValueError:
             symbol = None
         logger.warning(
             "Daily strategy %s idling on STALE market data: latest bar is for "
-            "session %s but the current session is %s. No evaluation until the "
+            "session %s but the latest completed session is %s. No evaluation until the "
             "cache is refreshed. Heal with `milodex data fetch-universe "
             "--universe-ref <ref> --start <before-gap> --end <today> --force` "
             "(see docs/TROUBLESHOOTING.md, Data: stale).",
@@ -1605,8 +1794,8 @@ class StrategyRunner:
                     severity="warning",
                     summary=(
                         f"Daily strategy {self._strategy_id} idling on stale market "
-                        f"data: latest bar session {stale_date.isoformat()} < current "
-                        f"session {expected_date.isoformat()}."
+                        f"data: latest bar session {stale_date.isoformat()} < latest "
+                        f"completed session {expected_date.isoformat()}."
                     ),
                     strategy_id=self._strategy_id,
                     session_id=self._session_id,

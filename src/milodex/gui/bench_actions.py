@@ -31,10 +31,12 @@ from milodex.gui.bench_v1 import (
     compute_menu_items,
 )
 from milodex.gui.row_formatters import _float_or_none, _int_or_none
-from milodex.gui.strategy_bank_state import _compute_gate_failures
+from milodex.gui.strategy_bank_state import _strategy_gate_failures
+from milodex.promotion.policy import ACTIVE_PROMOTION_POLICY
 
 if TYPE_CHECKING:
     from milodex.gui.strategy_row import _StrategyRow
+    from milodex.strategies.loader import StrategyConfig
 
 
 def _compute_bench_action_menu(row: _StrategyRow) -> list[dict[str, Any]]:
@@ -74,9 +76,14 @@ def _compute_bench_action_menu(row: _StrategyRow) -> list[dict[str, Any]]:
         evidence_by_stage=evidence,
         runs_in_flight=row.runs_in_flight,
         is_session_running=row.session_state == "running",
+        rerun_while_passing=row.rerun_while_passing,
     )
 
     items = compute_menu_items(state)
+    # A row shown at backtest whose config claims another stage (paper with no
+    # promotion record) cannot be promoted: submit refuses any other source stage.
+    if row.meta_stage and row.meta_stage != row.stage:
+        items = [item for item in items if not item.label.startswith("Promote to ")]
     return [
         {
             "label": item.label,
@@ -90,8 +97,9 @@ def _compute_bench_action_menu(row: _StrategyRow) -> list[dict[str, Any]]:
 
 def _bench_evidence_by_stage(
     metrics: dict[str, Any],
-    family: str,
+    config: StrategyConfig,
 ) -> dict[Stage, EvidenceRecord]:
+    """Backtest evidence with the PAPER gate's verdict, the gate a submit applies."""
     sharpe = _float_or_none(metrics.get("sharpe"))
     max_dd = _float_or_none(metrics.get("max_drawdown_pct"))
     trade_count = _int_or_none(metrics.get("trade_count"))
@@ -101,7 +109,9 @@ def _bench_evidence_by_stage(
     if not has_completed_backtest:
         return {Stage.BACKTEST: EvidenceRecord(Freshness.MISSING, GateResult.PENDING)}
 
-    failures = _compute_gate_failures(sharpe, max_dd, trade_count, family)
+    failures = _strategy_gate_failures(
+        config, sharpe, max_dd, trade_count, gate=ACTIVE_PROMOTION_POLICY.paper_gate
+    )
     return {
         Stage.BACKTEST: EvidenceRecord(
             Freshness.FRESH,
@@ -553,6 +563,7 @@ def _evidence_packet(row: _StrategyRow) -> dict[str, Any]:
             "promotionType": row.promotion_type,
         },
         "gate": {
+            "tier": row.gate_tier,
             "failures": list(row.gate_failures),
             "freshness": freshness,
             "gateResult": gate_result,

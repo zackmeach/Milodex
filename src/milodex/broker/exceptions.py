@@ -17,6 +17,14 @@ class BrokerAuthError(BrokerError):
     """Authentication failed (bad or expired credentials)."""
 
 
+class OrderNotFoundError(BrokerError):
+    """The broker answered that it has no such order.
+
+    Only this answer proves an order is gone. Any other ``BrokerError`` from an order
+    lookup (server error, rate limit, bad credentials) says nothing about the order.
+    """
+
+
 class InsufficientFundsError(BrokerError):
     """Not enough buying power to execute the order."""
 

@@ -35,6 +35,7 @@ from milodex.broker.exceptions import (
     BrokerConnectionError,
     BrokerError,
     InsufficientFundsError,
+    OrderNotFoundError,
     OrderRejectedError,
 )
 from milodex.broker.models import (
@@ -291,16 +292,21 @@ class AlpacaBrokerClient(BrokerClient):
     def get_order(self, order_id: str) -> Order:
         """Get order status from Alpaca.
 
-        Translates Alpaca ``APIError`` (e.g. a purged/unknown order id) into a
-        broker-agnostic ``BrokerError`` so callers (e.g. reconciliation order
-        sync) never see vendor exceptions — the broker boundary contract.
+        Translates Alpaca ``APIError`` into a broker-agnostic ``BrokerError`` so callers
+        (e.g. reconciliation order sync) never see vendor exceptions — the broker boundary
+        contract. A purged/unknown order id (HTTP 404) is ``OrderNotFoundError``; a
+        connection failure or timeout is ``BrokerConnectionError``.
         """
         try:
-            alpaca_order = call_with_retry_on_transient(
-                lambda: self._client.get_order_by_id(order_id)
+            alpaca_order = self._read_call(
+                "get_order",
+                lambda: call_with_retry_on_transient(
+                    lambda: self._client.get_order_by_id(order_id)
+                ),
             )
         except APIError as exc:
-            raise BrokerError(f"get_order({order_id}) failed: {exc}") from exc
+            error = OrderNotFoundError if exc.status_code == 404 else BrokerError
+            raise error(f"get_order({order_id}) failed: {exc}") from exc
         return self._translate_order(alpaca_order)
 
     def cancel_order(self, order_id: str) -> bool:

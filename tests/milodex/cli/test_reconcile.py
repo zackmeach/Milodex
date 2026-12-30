@@ -539,7 +539,7 @@ class _SyncStubBroker(_StubBroker):
         if self._error:
             raise self._error
         if order_id in self._raise_ids:
-            raise BrokerError(f"order {order_id} not found")
+            raise BrokerError(f"get_order({order_id}) failed: 503")
         return _broker_order(
             order_id,
             status=self._order_status.get(order_id, OrderStatus.CANCELLED),
@@ -571,6 +571,24 @@ def test_sync_orders_cli_closes_local_only_and_clears_veto(tmp_path: Path) -> No
 
     code, out, _ = _run(["reconcile", "--json"], tmp_path, broker=broker)
     assert json.loads(out.getvalue())["data"]["reconciliation_clean"] is True
+
+
+def test_sync_orders_cli_reports_an_order_the_broker_did_not_answer_for(tmp_path: Path) -> None:
+    store = EventStore(tmp_path / "milodex.db")
+    _append_local_trade(
+        store,
+        symbol="SPY",
+        side="sell",
+        quantity=13.0,
+        status="submitted",
+        broker_order_id="ord-x",
+        when=datetime.now(tz=UTC),
+    )
+    broker = _SyncStubBroker(orders=[], raise_ids={"ord-x"})
+    code, out, _ = _run(["reconcile", "sync-orders", "--reason", "r"], tmp_path, broker=broker)
+    assert code == 0
+    assert "SPY order ord-x" in out.getvalue()
+    assert "still open locally" in out.getvalue()
 
 
 def test_sync_orders_cli_requires_reason(tmp_path: Path) -> None:

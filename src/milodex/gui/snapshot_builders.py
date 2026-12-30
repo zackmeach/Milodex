@@ -42,11 +42,17 @@ from milodex.gui.row_formatters import (
     _meta_line,
     _now_iso,
     _paper_evidence,
+    _stage_mismatch_copy,
     _status_copy,
     _today_label,
 )
-from milodex.gui.strategy_bank_state import _compute_gate_failures
+from milodex.gui.strategy_bank_state import (
+    _compute_gate_failures,
+    _is_gate_exempt,
+    _strategy_gate_failures,
+)
 from milodex.gui.strategy_row import _StrategyRow, classify_archetype
+from milodex.promotion.policy import ACTIVE_PROMOTION_POLICY
 
 
 def build_front_page_snapshot(
@@ -180,10 +186,6 @@ def _strategy_rows(
         session = sessions.get(config.strategy_id, {})
         job = jobs.get(config.strategy_id, {})
         activity = _card_activity(session, job)
-        sharpe = _float_or_none(promotion.get("sharpe_ratio"), metrics.get("sharpe"))
-        max_dd = _float_or_none(promotion.get("max_drawdown_pct"), metrics.get("max_drawdown_pct"))
-        trade_count = _int_or_none(promotion.get("trade_count"), metrics.get("trade_count"))
-        failures = tuple(_compute_gate_failures(sharpe, max_dd, trade_count, config.family))
         effective_stage = config.stage if config.stage in _VISIBLE_STAGES else "backtest"
         # Promotion records — not YAML stage — are the binding source for a
         # promoted stage (docs/STRATEGY_BANK.md "How to refresh"). A config
@@ -194,6 +196,31 @@ def _strategy_rows(
         # archetype together, so the chip can never contradict the ladder.
         if effective_stage in {"paper", "micro_live", "live"} and not promotion:
             effective_stage = "backtest"
+        # Before paper, the evidence is the latest completed run: the menu judges
+        # that run, so the row must show it and Promote must submit it. A demoted
+        # strategy's old promotion row counts only when no completed run exists.
+        pre_paper = effective_stage in {"idle", "backtest"}
+        evidence_promotion = {} if pre_paper and metrics.get("run_id") else promotion
+        sharpe = _float_or_none(evidence_promotion.get("sharpe_ratio"), metrics.get("sharpe"))
+        max_dd = _float_or_none(
+            evidence_promotion.get("max_drawdown_pct"), metrics.get("max_drawdown_pct")
+        )
+        trade_count = _int_or_none(
+            evidence_promotion.get("trade_count"), metrics.get("trade_count")
+        )
+        gate_exempt = _is_gate_exempt(config.strategy_id)
+        if pre_paper:
+            failures, capital_failures = (
+                tuple(_strategy_gate_failures(config, sharpe, max_dd, trade_count, gate=gate))
+                for gate in (
+                    ACTIVE_PROMOTION_POLICY.paper_gate,
+                    ACTIVE_PROMOTION_POLICY.capital_gate,
+                )
+            )
+        else:
+            failures = capital_failures = tuple(
+                _compute_gate_failures(sharpe, max_dd, trade_count, config.family)
+            )
         # Distinct honest state (NOT a stage lift): the YAML claims a promoted
         # stage, an active frozen manifest exists AT that stage (the risk
         # layer's no_frozen_manifest veto is cleared — the strategy is
@@ -217,15 +244,33 @@ def _strategy_rows(
         archetype = classify_archetype(
             config.family, effective_stage, promotion_type, list(failures) if evaluated else []
         )
-        evidence_by_stage = _bench_evidence_by_stage(metrics, config.family)
+        evidence_by_stage = _bench_evidence_by_stage(metrics, config)
+        # A re-run stays on offer until the run in evidence_by_stage clears the
+        # capital thresholds with the default trade floor. From paper onward that
+        # is not the run behind ``failures``, which come from the promotion record.
+        rerun_while_passing = not gate_exempt and bool(
+            _compute_gate_failures(
+                _float_or_none(metrics.get("sharpe")),
+                _float_or_none(metrics.get("max_drawdown_pct")),
+                _int_or_none(metrics.get("trade_count")),
+            )
+        )
         runs_in_flight = _bench_runs_in_flight(job)
         status_kind, status_word, status_tail = _status_copy(
-            config.stage, failures, sharpe, max_dd, trade_count
+            effective_stage,
+            failures,
+            capital_failures,
+            sharpe,
+            max_dd,
+            trade_count,
+            gate_exempt=gate_exempt,
         )
         if frozen_unrecorded:
             status_kind, status_word, status_tail = _frozen_unrecorded_copy(config.stage)
+        elif evaluated and not failures and config.stage != effective_stage:
+            status_kind, status_word, status_tail = _stage_mismatch_copy(config.stage)
         meta_config_key = f"{config.family}.{config.template}"
-        meta_evidence_label, meta_evidence_at = _meta_evidence(promotion, metrics)
+        meta_evidence_label, meta_evidence_at = _meta_evidence(evidence_promotion, metrics)
         display_name, display_name_source = _display_name(config)
         rows.append(
             _StrategyRow(
@@ -242,7 +287,7 @@ def _strategy_rows(
                 max_drawdown_pct=max_dd,
                 trade_count=trade_count,
                 evidence_run_id=str(
-                    promotion.get("backtest_run_id") or metrics.get("run_id") or ""
+                    evidence_promotion.get("backtest_run_id") or metrics.get("run_id") or ""
                 ),
                 backtest_run_started_at=str(metrics.get("started_at") or ""),
                 promoted_at=str(promotion.get("recorded_at") or ""),
@@ -250,11 +295,12 @@ def _strategy_rows(
                 frozen_unrecorded=frozen_unrecorded,
                 frozen_stage=config.stage if frozen_unrecorded else "",
                 gate_failures=failures,
+                gate_tier="paper" if pre_paper else "capital",
                 archetype=archetype,
                 status_kind=status_kind,
                 status_word=status_word,
                 status_tail=status_tail,
-                meta_line=_meta_line(config, promotion, metrics),
+                meta_line=_meta_line(config, evidence_promotion, metrics),
                 meta_config_key=meta_config_key,
                 meta_stage=config.stage,
                 meta_evidence_label=meta_evidence_label,
@@ -268,6 +314,7 @@ def _strategy_rows(
                 job_action_type=str(job.get("action_type") or ""),
                 job_detail=str(job.get("detail") or ""),
                 evidence_by_stage=evidence_by_stage,
+                rerun_while_passing=rerun_while_passing,
                 runs_in_flight=runs_in_flight,
             )
         )

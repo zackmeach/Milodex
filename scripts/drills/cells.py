@@ -119,10 +119,10 @@ def cell_stale_market_data() -> DrillResult:
             execution_service=service,
             event_store=event_store,
         )
-        # Fault: pin the clock +2 days past the latest bar so the newest
-        # available daily bar is a PRIOR session's close (the stale-decline case).
+        # Fault: pin the clock a week past the latest bar, so whatever weekday the drill
+        # runs on, the feed is missing at least one completed session.
         latest_ts = provider.get_latest_bar("SPY").timestamp
-        fake_now = latest_ts.to_pydatetime() + timedelta(days=2)
+        fake_now = latest_ts.to_pydatetime() + timedelta(days=7)
         runner._now = lambda: fake_now  # noqa: SLF001
 
         for _ in range(3):
@@ -156,7 +156,7 @@ def cell_stale_market_data() -> DrillResult:
         return DrillResult(
             name="stale_market_data",
             status="PASS" if passed else "FAIL",
-            fault="in-process daily StrategyRunner polled with clock +2d past the latest bar "
+            fault="in-process daily StrategyRunner polled with clock +7d past the latest bar "
             "(stub provider returns a prior-session daily bar) against a scratch event store",
             operator_output=_trim(
                 status.stdout, keep=("operator alerts", "stale_market_data_idle", "[warning]")

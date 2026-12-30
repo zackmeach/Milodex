@@ -282,6 +282,8 @@ All three would also fail the capital-readiness gate on their latest runs (see t
 
 Gate codes: `[S]` = Sharpe below the capital-readiness floor, `[D]` = MaxDD above the capital-readiness ceiling, `[N]` = trade count below the strategy's configured `backtest.min_trades_required` floor. Authoritative threshold values are in `src/milodex/promotion/policy.py` / ADR 0052.
 
+`[S]` and `[D]` here are capital-tier. Entry to paper uses looser Sharpe and drawdown limits with the same trade floor, and that is the gate the Bench applies when it offers **Promote to Paper**. A strategy blocked here only on `[S]` or `[D]` can therefore still be offered promotion there, as `nr7_inside` is on the figures below.
+
 Walk-forward methodology and canonical window 2020-01-01 to 2024-12-31 per ADR 0021 and ADR 0030.
 
 Strategies with no promotion event — genuinely pre-promotion. (The three previously-listed `52w_high_proximity`, `xsec_rotation`, and `turn_of_month` rows moved to the Idle section above; ORB moved to the Intraday harness-validation canaries section above.)

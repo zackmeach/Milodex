@@ -31,7 +31,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             "durable reconciliation verdict, and flag drift. As of R-OPS-004 "
             "v1.3, filled-since-last-sync and canceled-since-last-sync are "
             "enforced (detected here and closed by the audited sync-orders "
-            "path, run at runner session-close and on demand); one dimension "
+            "path, run at runner session-close, at New York day rollover and "
+            "on demand); one dimension "
             "remains warning-only: strategy-to-order linkage verification."
         ),
     )
@@ -187,6 +188,15 @@ def _run_sync_orders(
     filled = sum(1 for s in result.synced if s.recorded_status == "filled")
     cancelled = sum(1 for s in result.synced if s.recorded_status == "cancelled")
     rejected = sum(1 for s in result.synced if s.recorded_status == "rejected")
+    warnings = [
+        *result.adjustment_warnings,
+        *(
+            f"{s.symbol} order {s.broker_order_id}: the broker did not answer the status lookup, "
+            "so the order is still open locally. Run sync-orders again."
+            for s in result.skipped
+            if s.recorded_status == "lookup_failed"
+        ),
+    ]
     data: dict[str, Any] = {
         "explanation_id": result.explanation_id,
         "synced": [asdict(s) for s in result.synced],
@@ -198,14 +208,14 @@ def _run_sync_orders(
             f"Synced {len(result.synced)} order(s): {filled} filled, {cancelled} cancelled, "
             f"{rejected} rejected; {len(result.skipped)} skipped."
         ),
-        *result.adjustment_warnings,
+        *warnings,
         "Run `milodex reconcile` again to persist the clean verdict and clear the readiness veto.",
     ]
     return CommandResult(
         command="reconcile.sync-orders",
         data=data,
         human_lines=human,
-        warnings=result.adjustment_warnings,
+        warnings=warnings,
     )
 
 
